@@ -1,0 +1,548 @@
+// Circuito de una carga: PDF → lectura → cliente → modelo → clasificación → dudas → Excel.
+import fs from 'node:fs';
+import path from 'node:path';
+import { all, id, now, one, run, tx } from './db.js';
+import { dataDir, aiMode, ai, retentionHours } from './config.js';
+import { HttpError } from './errors.js';
+import { readPdf } from './pdf/reader.js';
+import { analyzeTemplate, learnFromWorkbook, loadWorkbook, makeModel, cellText } from './excel/template.js';
+import { buildWorkbook, monthLabel, type OutputSheet } from './excel/output.js';
+import { useAI, jobCost, type AIContext } from './ai/index.js';
+import { learnAnswer, learnEntries, rulesFor, suggestLocally } from './rules.js';
+import { conceptKey, typeById } from '../shared/concepts.js';
+import { planById } from '../shared/plans.js';
+import type { SessionUser } from './auth.js';
+import type {
+  Currency, GroupView, JobListItem, JobStatus, JobView, MessageView, MovementView, QuestionView, Side, Suggestion, TemplateStructure,
+} from '../shared/types.js';
+
+type Movement = { id: string; date: string; description: string; debit: number; credit: number; key: string; side: Side };
+type Statement = {
+  id: string; fileName: string; bankKey: string; bankName: string; accountId: string; accountNumber: string; currency: Currency;
+  periodFrom: string; periodTo: string; opening: number | null; closing: number | null; difference: number | null; movements: Movement[]; count: number;
+};
+type Group = { id: string; bankKey: string; bankName: string; currency: Currency; templateId: string | null; inherited: boolean; learnedRules: number };
+type AiCacheItem = { column: string | null; type: string; confidence: number; reason: string };
+type JobData = {
+  statements: Statement[];
+  groups: Group[];
+  ai: Record<string, AiCacheItem>;      // groupId|key|side → sugerencia de la IA
+  answers: Record<string, string>;      // groupId|key|side → columna elegida en esta carga
+  pendingExcel: { file: string; name: string }[];
+  purged?: boolean;
+};
+type JobRow = { id: string; studio_id: string; user_id: string; client_id: string | null; title: string; status: JobStatus; data: string; created: string; updated: string; downloaded: string | null };
+type Upload = { originalname: string; buffer: Buffer };
+
+const emptyData = (): JobData => ({ statements: [], groups: [], ai: {}, answers: {}, pendingExcel: [] });
+const fmtMoney = (n: number) => n.toLocaleString('es-AR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const MONTHS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+const shortMonth = (period: string) => `${MONTHS[Number(period.slice(5, 7)) - 1]} ${period.slice(0, 4)}`;
+const qid = (groupId: string, key: string, side: Side) => `${groupId}|${key}|${side}`;
+
+function load(user: SessionUser, jobId: string): { row: JobRow; data: JobData } {
+  const row = one<JobRow>('SELECT * FROM jobs WHERE id = ? AND studio_id = ?', jobId, user.studio_id);
+  if (!row) throw new HttpError(404, 'No encontré esa carga.');
+  return { row, data: JSON.parse(row.data) as JobData };
+}
+function save(row: JobRow, data: JobData) {
+  const status = computeStatus(row, data);
+  run('UPDATE jobs SET data = ?, status = ?, title = ?, client_id = ?, updated = ? WHERE id = ?', JSON.stringify(data), status, row.title, row.client_id, now(), row.id);
+  row.status = status;
+}
+function message(jobId: string, role: 'folio' | 'user', text: string, kind: MessageView['kind'] = 'text', files?: MessageView['files']) {
+  run('INSERT INTO messages(id, job_id, role, kind, text, data, created) VALUES (?,?,?,?,?,?,?)', id(), jobId, role, kind, text, files ? JSON.stringify(files) : null, now());
+}
+
+export function createJob(user: SessionUser) {
+  const jobId = id();
+  run('INSERT INTO jobs(id, studio_id, user_id, client_id, title, status, data, created, updated) VALUES (?,?,?,?,?,?,?,?,?)',
+    jobId, user.studio_id, user.id, null, 'Nueva carga', 'empty', JSON.stringify(emptyData()), now(), now());
+  return jobId;
+}
+
+export function listJobs(user: SessionUser): JobListItem[] {
+  return all<{ id: string; title: string; status: JobStatus; updated: string; name: string | null }>(
+    `SELECT j.id, j.title, j.status, j.updated, c.name FROM jobs j LEFT JOIN clients c ON c.id = j.client_id
+     WHERE j.studio_id = ? ORDER BY j.updated DESC LIMIT 60`, user.studio_id)
+    .map(r => ({ id: r.id, title: r.title, status: r.status, updated: r.updated, clientName: r.name }));
+}
+
+export function deleteJob(user: SessionUser, jobId: string) {
+  const { row, data } = load(user, jobId);
+  for (const p of data.pendingExcel) fs.rmSync(p.file, { force: true });
+  run('DELETE FROM jobs WHERE id = ?', row.id);
+}
+
+// ---------- Archivos ----------
+
+export async function addFiles(user: SessionUser, jobId: string, files: Upload[], targetGroupId?: string): Promise<JobView> {
+  const { row, data } = load(user, jobId);
+  if (data.purged) throw new HttpError(400, 'Esta carga ya se cerró y sus movimientos se borraron. Abrí una nueva carga.');
+  if (!files.length) throw new HttpError(400, 'No recibí archivos.');
+  const ctx: AIContext = { studioId: user.studio_id, jobId, notes: [] };
+  const kind = (n: string) => (/\.pdf$/i.test(n) ? 'pdf' : /\.xlsx$/i.test(n) ? 'xlsx' : 'other') as 'pdf' | 'xlsx' | 'other';
+  message(jobId, 'user', '', 'files', files.map(f => ({ name: f.originalname, kind: kind(f.originalname) })));
+
+  const pdfs = files.filter(f => kind(f.originalname) === 'pdf');
+  const excels = files.filter(f => kind(f.originalname) === 'xlsx');
+  for (const f of files.filter(f => kind(f.originalname) === 'other')) {
+    message(jobId, 'folio', `No puedo usar **${f.originalname}**: subí los resúmenes en PDF y el modelo en Excel (.xlsx). Si tu Excel es .xls, abrilo y guardalo como .xlsx.`, 'error');
+  }
+
+  for (const f of pdfs) {
+    try { await addPdf(user, row, data, f, ctx); }
+    catch (error) { message(jobId, 'folio', `**${f.originalname}**: ${(error as Error).message}`, 'error'); }
+  }
+  for (const f of excels) {
+    try { await addExcel(user, row, data, f.originalname, f.buffer, ctx, targetGroupId); }
+    catch (error) { message(jobId, 'folio', `**${f.originalname}**: ${(error as Error).message}`, 'error'); }
+  }
+  // Excel subido antes que el PDF: lo usamos apenas aparece el banco.
+  if (data.pendingExcel.length && data.groups.some(g => !g.templateId)) {
+    for (const p of [...data.pendingExcel]) {
+      data.pendingExcel = data.pendingExcel.filter(x => x !== p);
+      try { await addExcel(user, row, data, p.name, fs.readFileSync(p.file), ctx); } catch (error) { message(jobId, 'folio', `**${p.name}**: ${(error as Error).message}`, 'error'); }
+      fs.rmSync(p.file, { force: true });
+    }
+  }
+  await classify(user, row, data, ctx);
+  for (const note of new Set(ctx.notes)) message(jobId, 'folio', note);
+  save(row, data);
+  nextStepMessage(row, data, user);
+  return view(user, jobId);
+}
+
+async function addPdf(user: SessionUser, row: JobRow, data: JobData, file: Upload, ctx: AIContext) {
+  const read = await readPdf(file.originalname, file.buffer, ctx);
+  if (!read.accounts.some(a => a.movements.length) && !read.accounts.length) throw new Error('No encontré cuentas ni movimientos en el PDF.');
+
+  // Cliente: por CUIT o por nombre. Si es nuevo, se crea solo.
+  let client = read.holderCuit ? one<{ id: string; name: string; cuit: string | null }>('SELECT id, name, cuit FROM clients WHERE studio_id = ? AND cuit = ?', user.studio_id, read.holderCuit) : undefined;
+  client ||= one('SELECT id, name, cuit FROM clients WHERE studio_id = ? AND upper(name) = upper(?)', user.studio_id, read.holderName);
+  if (row.client_id && client && client.id !== row.client_id) {
+    const current = one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id)!;
+    throw new Error(`es de ${client.name}, pero esta carga es de ${current.name}. Subilo en una carga nueva.`);
+  }
+  if (row.client_id && !client) {
+    const current = one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id)!;
+    throw new Error(`es de ${read.holderName}, pero esta carga es de ${current.name}. Subilo en una carga nueva.`);
+  }
+  let isNewClient = false;
+  if (!client) {
+    client = { id: id(), name: read.holderName, cuit: read.holderCuit };
+    run('INSERT INTO clients(id, studio_id, name, cuit, created) VALUES (?,?,?,?,?)', client.id, user.studio_id, client.name, client.cuit, now());
+    isNewClient = true;
+  }
+  row.client_id = client.id;
+
+  const plan = planById(one<{ plan: string }>('SELECT plan FROM studios WHERE id = ?', user.studio_id)!.plan);
+  const lines: string[] = [];
+  for (const account of read.accounts) {
+    let acc = one<{ id: string }>('SELECT id FROM accounts WHERE studio_id = ? AND bank_key = ? AND number = ?', user.studio_id, read.bankKey, account.number);
+    if (!acc) {
+      acc = { id: id() };
+      run('INSERT INTO accounts(id, studio_id, client_id, bank_key, bank_name, number, currency, created) VALUES (?,?,?,?,?,?,?,?)',
+        acc.id, user.studio_id, client.id, read.bankKey, read.bankName, account.number, account.currency, now());
+    }
+    const periodFrom = account.movements[0]?.date || read.periodFrom || '';
+    const periodTo = account.movements.at(-1)?.date || read.periodTo || '';
+    if (data.statements.some(s => s.accountId === acc!.id && s.periodFrom === periodFrom && s.periodTo === periodTo && s.count === account.movements.length)) {
+      lines.push(`Cta. ${account.number}: ese período ya estaba cargado, no lo sumé de nuevo.`);
+      continue;
+    }
+    // Cupo del plan: cada cuenta y mes cuenta una vez por año.
+    const months = [...new Set(account.movements.map(m => m.date.slice(0, 7)))];
+    if (!months.length && periodFrom) months.push(periodFrom.slice(0, 7));
+    tx(() => {
+      const year = String(new Date().getFullYear());
+      const used = one<{ n: number }>('SELECT COUNT(*) AS n FROM statement_usage WHERE studio_id = ? AND year = ?', user.studio_id, year)!.n;
+      const fresh = months.filter(m => !one('SELECT 1 FROM statement_usage WHERE studio_id = ? AND account_id = ? AND period = ?', user.studio_id, acc!.id, m));
+      if (used + fresh.length > plan.statementsPerYear) throw new HttpError(402, `tu plan ${plan.name} incluye ${plan.statementsPerYear} resúmenes por año y ya usaste ${used}. Pasate a un plan mayor para seguir.`);
+      for (const m of fresh) run('INSERT INTO statement_usage(studio_id, account_id, period, year, month, created) VALUES (?,?,?,?,?,?)', user.studio_id, acc!.id, m, year, m, now());
+    });
+    const movements: Movement[] = account.movements.map(m => {
+      const side: Side = m.debit > 0 ? 'debit' : 'credit';
+      return { id: id(), date: m.date, description: m.description, debit: m.debit, credit: m.credit, key: conceptKey(m.description), side };
+    });
+    data.statements.push({
+      id: id(), fileName: file.originalname, bankKey: read.bankKey, bankName: read.bankName, accountId: acc.id, accountNumber: account.number,
+      currency: account.currency, periodFrom, periodTo, opening: account.opening, closing: account.closing, difference: account.difference, movements, count: movements.length,
+    });
+    if (!data.groups.some(g => g.bankKey === read.bankKey && g.currency === account.currency)) {
+      const template = one<{ id: string }>('SELECT id FROM templates WHERE studio_id = ? AND client_id = ? AND bank_key = ? AND currency = ? ORDER BY created DESC',
+        user.studio_id, client.id, read.bankKey, account.currency);
+      data.groups.push({ id: id(), bankKey: read.bankKey, bankName: read.bankName, currency: account.currency, templateId: template?.id || null, inherited: false, learnedRules: 0 });
+    }
+    const check = account.difference === null ? 'no encontré los saldos para controlar' : Math.abs(account.difference) < 0.01 ? 'los saldos cierran ✓' : `**los saldos no cierran por $ ${fmtMoney(account.difference)}**, revisá el PDF`;
+    lines.push(`**${read.bankName}** · Cta. ${account.number} (${account.currency === 'USD' ? 'dólares' : 'pesos'}) · ${months.map(shortMonth).join(', ') || 'sin movimientos'} · ${movements.length} movimientos · ${check}.`);
+  }
+  const extras: string[] = [];
+  if (read.learnedBank) extras.push(`Es la primera vez que veo un resumen de **${read.bankName}**: aprendí a leerlo y desde ahora lo reconozco sin costo.`);
+  if (isNewClient) extras.push(`**${client.name}**${client.cuit ? ` (CUIT ${client.cuit})` : ''} es un cliente nuevo: lo agregué a tu lista.`);
+  message(row.id, 'folio', [`Leí **${file.originalname}**:`, ...lines.map(l => '- ' + l), ...extras].join('\n'));
+  updateTitle(row, data);
+}
+
+function updateTitle(row: JobRow, data: JobData) {
+  const client = row.client_id ? one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id) : null;
+  const banks = [...new Set(data.statements.map(s => s.bankName))].join(', ');
+  const months = [...new Set(data.statements.flatMap(s => s.movements.map(m => m.date.slice(0, 7))))].sort();
+  const period = months.length ? (months.length === 1 ? shortMonth(months[0]) : `${shortMonth(months[0])} – ${shortMonth(months.at(-1)!)}`) : '';
+  row.title = [client?.name, banks, period].filter(Boolean).join(' · ') || 'Nueva carga';
+}
+
+async function addExcel(user: SessionUser, row: JobRow, data: JobData, name: string, buffer: Buffer, ctx: AIContext, targetGroupId?: string) {
+  const waiting = data.groups.filter(g => !g.templateId);
+  if (!data.groups.length) {
+    const file = path.join(dataDir, 'templates', `pending-${id()}.xlsx`);
+    fs.writeFileSync(file, buffer);
+    data.pendingExcel.push({ file, name });
+    message(row.id, 'folio', `Guardé **${name}**. Ahora subí el PDF del banco para saber a qué cuenta corresponde.`);
+    return;
+  }
+  const wb = await loadWorkbook(buffer);
+  let group = targetGroupId ? data.groups.find(g => g.id === targetGroupId) : undefined;
+  if (!group) {
+    const text = wb.worksheets.slice(0, 2).flatMap(ws => { const t: string[] = []; ws.eachRow((r, n) => { if (n < 24) r.eachCell(c => { t.push(cellText(c.value)); }); }); return t; }).join(' ').toUpperCase();
+    const hintUsd = /DOLAR|U\$S|USD/.test(text);
+    const pool = waiting.length ? waiting : data.groups;
+    group = pool.find(g => (g.currency === 'USD') === hintUsd) || pool[0];
+  }
+  const structure = await analyzeTemplate(wb, name, ctx);
+  const learned = learnFromWorkbook(wb, structure);
+  const learnedRules = learnEntries(user.studio_id, row.client_id!, learned);
+  const model = await makeModel(await loadWorkbook(buffer), structure);
+  const templateId = id();
+  const file = path.join(dataDir, 'templates', `${templateId}.xlsx`);
+  fs.writeFileSync(file, model);
+  run('INSERT INTO templates(id, studio_id, client_id, bank_key, bank_name, currency, name, file, structure, created) VALUES (?,?,?,?,?,?,?,?,?,?)',
+    templateId, user.studio_id, row.client_id, group.bankKey, group.bankName, group.currency, name, file, JSON.stringify(structure), now());
+  group.templateId = templateId;
+  group.inherited = false;
+  group.learnedRules = learnedRules;
+  const debit = structure.columns.filter(c => c.side === 'debit').map(c => c.label);
+  const credit = structure.columns.filter(c => c.side === 'credit').map(c => c.label);
+  message(row.id, 'folio', [
+    `Tomé **${name}** como modelo para ${group.bankName} (${group.currency === 'USD' ? 'dólares' : 'pesos'}), hoja "${structure.sheet}": títulos en la fila ${structure.headerRow}, concepto en ${structure.descCol} y fecha en ${structure.dateCol}.`,
+    `- **Salidas de dinero:** ${debit.join(', ') || '—'}`,
+    `- **Entradas de dinero:** ${credit.join(', ') || '—'}`,
+    learned.length ? `Del año anterior aprendí **${learnedRules} conceptos** de este cliente. Si alguna columna está del lado equivocado, tocala en la tarjeta de abajo.` : 'El Excel no tenía movimientos cargados: voy a preguntarte más la primera vez.',
+  ].join('\n'));
+}
+
+export async function useStudioTemplate(user: SessionUser, jobId: string, groupId: string, templateId: string): Promise<JobView> {
+  const { row, data } = load(user, jobId);
+  const group = data.groups.find(g => g.id === groupId);
+  const template = one<{ id: string; name: string }>('SELECT id, name FROM templates WHERE id = ? AND studio_id = ?', templateId, user.studio_id);
+  if (!group || !template) throw new HttpError(404, 'No encontré ese modelo.');
+  group.templateId = template.id;
+  group.inherited = true;
+  message(jobId, 'user', `Usar el formato de "${template.name}"`);
+  message(jobId, 'folio', `Uso el diseño de **${template.name}** para ${group.bankName}. Como no tengo el año anterior de este cliente, voy a preguntarte más conceptos esta primera vez.`);
+  const ctx: AIContext = { studioId: user.studio_id, jobId, notes: [] };
+  await classify(user, row, data, ctx);
+  for (const note of new Set(ctx.notes)) message(jobId, 'folio', note);
+  save(row, data);
+  nextStepMessage(row, data, user);
+  return view(user, jobId);
+}
+
+export async function setColumnSide(user: SessionUser, jobId: string, groupId: string, col: string, side: Side): Promise<JobView> {
+  const { row, data } = load(user, jobId);
+  const group = data.groups.find(g => g.id === groupId);
+  if (!group?.templateId) throw new HttpError(404, 'No encontré el modelo.');
+  const t = one<{ structure: string }>('SELECT structure FROM templates WHERE id = ?', group.templateId)!;
+  const structure = JSON.parse(t.structure) as TemplateStructure;
+  const column = structure.columns.find(c => c.col === col);
+  if (!column) throw new HttpError(404, 'No encontré esa columna.');
+  column.side = side;
+  run('UPDATE templates SET structure = ? WHERE id = ?', JSON.stringify(structure), group.templateId);
+  const ctx: AIContext = { studioId: user.studio_id, jobId, notes: [] };
+  await classify(user, row, data, ctx);
+  save(row, data);
+  return view(user, jobId);
+}
+
+// ---------- Clasificación ----------
+
+function templateOf(templateId: string) {
+  const t = one<{ id: string; name: string; file: string; structure: string }>('SELECT id, name, file, structure FROM templates WHERE id = ?', templateId);
+  return t ? { ...t, structure: JSON.parse(t.structure) as TemplateStructure } : null;
+}
+const statementsOf = (data: JobData, g: Group) => data.statements.filter(s => s.bankKey === g.bankKey && s.currency === g.currency);
+
+type Classified = { column: string | null; source: MovementView['source']; suggestion: Suggestion | null; hard: boolean };
+
+function classifyMovement(data: JobData, g: Group, m: Movement, labels: Set<string>, rules: ReturnType<typeof rulesFor>, studioId: string): Classified {
+  const k = qid(g.id, m.key, m.side);
+  const answer = data.answers[k];
+  if (answer && labels.has(answer)) return { column: answer, source: 'respuesta', suggestion: null, hard: false };
+  const ruleKey = `${m.key}|${m.side}`;
+  const clientRule = rules.client.get(ruleKey);
+  if (clientRule && labels.has(clientRule.column_label)) return { column: clientRule.column_label, source: 'cliente', suggestion: null, hard: false };
+  const studioRule = rules.studio.get(ruleKey);
+  if (studioRule && labels.has(studioRule.column_label)) return { column: studioRule.column_label, source: 'estudio', suggestion: null, hard: false };
+  let suggestion = suggestLocally(studioId, g.bankKey, m.key, m.description, m.side, labels, rules.client);
+  const cached = data.ai[k];
+  if (!suggestion && cached?.column && labels.has(cached.column)) suggestion = { column: cached.column, source: 'ia', confidence: cached.confidence, reason: cached.reason };
+  const type = cached ? typeById(cached.type) : undefined;
+  const hard = (type ? !type.generic : /TRANSF|TRF|DEBIN/.test(m.key)) || !suggestion || suggestion.confidence < 0.5;
+  return { column: null, source: 'pendiente', suggestion, hard };
+}
+
+async function classify(user: SessionUser, row: JobRow, data: JobData, ctx: AIContext) {
+  if (!row.client_id) return;
+  const rules = rulesFor(user.studio_id, row.client_id);
+  for (const g of data.groups) {
+    if (!g.templateId) continue;
+    const template = templateOf(g.templateId);
+    if (!template) continue;
+    const labels = new Set(template.structure.columns.map(c => c.label));
+    const ask = new Map<string, Movement>();
+    for (const s of statementsOf(data, g)) for (const m of s.movements) {
+      const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
+      const k = qid(g.id, m.key, m.side);
+      if (c.source === 'pendiente' && !c.suggestion && !data.ai[k]) ask.set(k, m);
+    }
+    if (!ask.size) continue;
+    const examples = [...rules.client.values(), ...rules.studio.values()].filter(r => labels.has(r.column_label) && r.example)
+      .slice(0, 50).map(r => ({ text: r.example, side: r.side, column: r.column_label }));
+    const entries = [...ask.entries()];
+    for (let i = 0; i < entries.length; i += 60) {
+      const batch = entries.slice(i, i + 60);
+      const counts = new Map<string, number>();
+      for (const s of statementsOf(data, g)) for (const m of s.movements) { const k = qid(g.id, m.key, m.side); counts.set(k, (counts.get(k) || 0) + 1); }
+      const result = await useAI(ctx, 'sugerir columnas', engine => engine.classify({
+        bankName: g.bankName,
+        columns: template.structure.columns,
+        concepts: batch.map(([k, m], n) => ({ id: String(n), text: m.description, side: m.side, count: counts.get(k) || 1, example: `${m.date} $ ${fmtMoney(m.debit || m.credit)}` })),
+        examples,
+      }));
+      for (const item of result.items) {
+        const entry = batch[Number(item.id)];
+        if (!entry) continue;
+        data.ai[entry[0]] = { column: item.column && labels.has(item.column) ? item.column : null, type: item.type, confidence: Math.max(0, Math.min(1, item.confidence)), reason: item.reason };
+      }
+    }
+  }
+}
+
+function questionsOf(user: SessionUser, row: JobRow, data: JobData): QuestionView[] {
+  if (!row.client_id) return [];
+  const rules = rulesFor(user.studio_id, row.client_id);
+  const map = new Map<string, QuestionView>();
+  for (const g of data.groups) {
+    if (!g.templateId) continue;
+    const template = templateOf(g.templateId);
+    if (!template) continue;
+    const labels = new Set(template.structure.columns.map(c => c.label));
+    for (const s of statementsOf(data, g)) for (const m of s.movements) {
+      const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
+      if (c.source !== 'pendiente') continue;
+      const k = qid(g.id, m.key, m.side);
+      const q = map.get(k) || { id: k, key: m.key, side: m.side, groupId: g.id, text: m.description, count: 0, total: 0, examples: [], suggestion: c.suggestion, hard: c.hard, answer: null };
+      q.count++;
+      q.total = Math.round((q.total + m.debit + m.credit) * 100) / 100;
+      if (q.examples.length < 3) q.examples.push({ date: m.date, amount: m.debit || m.credit });
+      map.set(k, q);
+    }
+  }
+  return [...map.values()].sort((a, b) => Number(a.hard) - Number(b.hard) || b.total - a.total);
+}
+
+function computeStatus(row: JobRow, data: JobData): JobStatus {
+  if (!data.statements.length) return 'empty';
+  if (data.groups.some(g => !g.templateId)) return 'needs_template';
+  const user = { studio_id: row.studio_id } as SessionUser;
+  return questionsOf(user, row, data).length ? 'questions' : 'ready';
+}
+
+function nextStepMessage(row: JobRow, data: JobData, user: SessionUser) {
+  const status = computeStatus(row, data);
+  const client = row.client_id ? one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id) : null;
+  if (status === 'needs_template') {
+    const g = data.groups.find(x => !x.templateId)!;
+    const studioTemplates = one<{ n: number }>('SELECT COUNT(*) AS n FROM templates WHERE studio_id = ?', user.studio_id)!.n;
+    message(row.id, 'folio', `Para armar el Excel de **${client?.name}** en ${g.bankName} (${g.currency === 'USD' ? 'dólares' : 'pesos'}) necesito el modelo: **subí el Excel del año pasado** de este cliente y banco. Así aprendo cómo lo cargan ustedes.${studioTemplates ? ' Si no lo tenés, puedo usar el formato de otro cliente del estudio.' : ''}`);
+  } else if (status === 'questions') {
+    const qs = questionsOf(user, row, data);
+    const movs = qs.reduce((s, q) => s + q.count, 0);
+    const total = data.statements.reduce((s, st) => s + st.movements.length, 0);
+    message(row.id, 'folio', `Clasifiqué **${total - movs} de ${total}** movimientos con lo que ya sé. Me quedan **${qs.length} ${qs.length === 1 ? 'duda' : 'dudas'}** (${movs} movimientos). Elegí la columna de cada una o escribime, por ejemplo: *"las transferencias de Gómez son cobros"*.`);
+  } else if (status === 'ready') {
+    message(row.id, 'folio', 'Listo: todos los movimientos tienen columna. Revisá el resumen y descargá el Excel.');
+  }
+}
+
+// ---------- Respuestas y chat ----------
+
+export function answer(user: SessionUser, jobId: string, answers: { questionId: string; column: string }[]): JobView {
+  const { row, data } = load(user, jobId);
+  if (!row.client_id) throw new HttpError(400, 'Primero subí un PDF.');
+  const applied = applyAnswers(user, row, data, answers);
+  if (applied) message(jobId, 'folio', `Guardé ${applied === 1 ? '1 respuesta' : `${applied} respuestas`}. Queda aprendido para las próximas cargas de este cliente; los conceptos genéricos (impuestos, comisiones), para todo el estudio.`);
+  save(row, data);
+  if (row.status === 'ready') message(jobId, 'folio', 'Listo: todos los movimientos tienen columna. Descargá el Excel.');
+  return view(user, jobId);
+}
+
+function applyAnswers(user: SessionUser, row: JobRow, data: JobData, answers: { questionId: string; column: string }[]) {
+  let applied = 0;
+  for (const a of answers) {
+    const [groupId, key, side] = a.questionId.split('|') as [string, string, Side];
+    const g = data.groups.find(x => x.id === groupId);
+    const template = g?.templateId ? templateOf(g.templateId) : null;
+    if (!g || !template || !template.structure.columns.some(c => c.label === a.column)) continue;
+    const sample = statementsOf(data, g).flatMap(s => s.movements).find(m => m.key === key && m.side === side);
+    if (!sample) continue;
+    data.answers[a.questionId] = a.column;
+    learnAnswer(user.studio_id, row.client_id!, g.bankKey, sample.description, side, a.column, data.ai[a.questionId]?.type);
+    applied++;
+  }
+  return applied;
+}
+
+export async function chat(user: SessionUser, jobId: string, text: string): Promise<JobView> {
+  const { row, data } = load(user, jobId);
+  const content = text.trim().slice(0, 2000);
+  if (!content) throw new HttpError(400, 'Escribí un mensaje.');
+  message(jobId, 'user', content);
+  const questions = questionsOf(user, row, data);
+  if (!questions.length) {
+    message(jobId, 'folio', data.statements.length ? 'No tengo dudas pendientes en esta carga. Si querés cambiar la columna de un concepto, abrí "Ver movimientos" y elegí otra.' : 'Arrastrá los PDF del banco (y el Excel del año pasado si es un cliente nuevo) para empezar.');
+    save(row, data);
+    return view(user, jobId);
+  }
+  const ctx: AIContext = { studioId: user.studio_id, jobId, notes: [] };
+  const columns = data.groups.filter(g => g.templateId).flatMap(g => templateOf(g.templateId!)!.structure.columns)
+    .filter((c, i, list) => list.findIndex(x => x.label === c.label) === i);
+  const client = one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id!)!;
+  const short = questions.map((q, i) => ({ id: String(i), text: q.text, side: q.side, suggestion: q.suggestion?.column || null }));
+  const result = await useAI(ctx, 'chat de revisión', engine => engine.chat({ message: content, clientName: client.name, columns, questions: short }));
+  const answers = result.assignments.flatMap(a => a.questionIds.map(i => ({ questionId: questions[Number(i)]?.id, column: a.column }))).filter(a => a.questionId);
+  const applied = applyAnswers(user, row, data, answers);
+  message(jobId, 'folio', result.reply + (applied && !result.reply.includes('✓') ? ` ✓ (${applied} ${applied === 1 ? 'concepto' : 'conceptos'})` : ''));
+  for (const note of new Set(ctx.notes)) message(jobId, 'folio', note);
+  save(row, data);
+  if (row.status === 'ready') message(jobId, 'folio', 'Listo: todos los movimientos tienen columna. Descargá el Excel.');
+  return view(user, jobId);
+}
+
+// ---------- Vista, movimientos y descarga ----------
+
+export function view(user: SessionUser, jobId: string): JobView {
+  const { row, data } = load(user, jobId);
+  const client = row.client_id ? one<{ id: string; name: string; cuit: string | null }>('SELECT id, name, cuit FROM clients WHERE id = ?', row.client_id)! : null;
+  const rules = client ? rulesFor(user.studio_id, client.id) : null;
+  const groups: GroupView[] = data.groups.map(g => {
+    const template = g.templateId ? templateOf(g.templateId) : null;
+    const sts = statementsOf(data, g);
+    const labels = new Set(template?.structure.columns.map(c => c.label) || []);
+    let classified = 0, total = 0;
+    for (const s of sts) for (const m of s.movements) {
+      total++;
+      if (template && rules && classifyMovement(data, g, m, labels, rules, user.studio_id).column) classified++;
+    }
+    const months = [...new Set(sts.flatMap(s => s.movements.map(m => m.date.slice(0, 7))))].sort();
+    return {
+      id: g.id, bankKey: g.bankKey, bankName: g.bankName, currency: g.currency,
+      accounts: [...new Set(sts.map(s => s.accountNumber))], months,
+      template: template ? { id: template.id, name: template.name, structure: template.structure, learnedRules: g.learnedRules, inherited: g.inherited } : null,
+      movements: data.purged ? sts.reduce((s, x) => s + x.count, 0) : total, classified, pending: total - classified,
+      balancesOk: sts.every(s => s.difference !== null && Math.abs(s.difference) < 0.01),
+      fileName: fileNameOf(client?.name || 'Cliente', g, months),
+    };
+  });
+  const messages = all<{ id: string; role: 'folio' | 'user'; kind: MessageView['kind']; text: string; data: string | null; created: string }>(
+    'SELECT id, role, kind, text, data, created FROM messages WHERE job_id = ? ORDER BY created, rowid', jobId)
+    .map(m => ({ id: m.id, role: m.role, kind: m.kind, text: m.text, files: m.data ? JSON.parse(m.data) : undefined, created: m.created }));
+  const studioTemplates = all<{ id: string; name: string; client: string | null; bank_name: string; currency: Currency }>(
+    `SELECT t.id, t.name, c.name AS client, t.bank_name, t.currency FROM templates t LEFT JOIN clients c ON c.id = t.client_id
+     WHERE t.studio_id = ? ORDER BY t.created DESC LIMIT 20`, user.studio_id)
+    .map(t => ({ id: t.id, name: t.name, clientName: t.client, bankName: t.bank_name, currency: t.currency }));
+  return {
+    id: row.id, title: row.title, status: row.status, client,
+    statements: data.statements.map(s => ({
+      id: s.id, fileName: s.fileName, bankName: s.bankName, accountNumber: s.accountNumber, currency: s.currency, periodFrom: s.periodFrom, periodTo: s.periodTo,
+      months: [...new Set(s.movements.map(m => m.date.slice(0, 7)))], movements: s.count, opening: s.opening, closing: s.closing, difference: s.difference,
+    })),
+    groups, questions: data.purged ? [] : questionsOf(user, row, data), messages, studioTemplates,
+    ai: { mode: aiMode(), model: aiMode() === 'openai' ? ai.model : 'motor local', jobCostUsd: jobCost(jobId) },
+    created: row.created, updated: row.updated,
+  };
+}
+
+const fileNameOf = (client: string, g: Group, months: string[]) => {
+  const years = [...new Set(months.map(m => m.slice(0, 4)))].join('-');
+  return `${client} - ${g.bankName} - ${g.currency === 'USD' ? 'Dólares' : 'Pesos'}${years ? ' - ' + years : ''}.xlsx`.replace(/[\\/:*?"<>|]/g, '');
+};
+
+export function movements(user: SessionUser, jobId: string, groupId: string): MovementView[] {
+  const { row, data } = load(user, jobId);
+  const g = data.groups.find(x => x.id === groupId);
+  if (!g || !row.client_id) throw new HttpError(404, 'No encontré esa salida.');
+  const template = g.templateId ? templateOf(g.templateId) : null;
+  const labels = new Set(template?.structure.columns.map(c => c.label) || []);
+  const rules = rulesFor(user.studio_id, row.client_id);
+  return statementsOf(data, g).flatMap(s => s.movements.map(m => {
+    const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
+    return { date: m.date, description: m.description, debit: m.debit, credit: m.credit, account: s.accountNumber, column: c.column ?? c.suggestion?.column ?? null, source: c.source, questionId: qid(g.id, m.key, m.side) };
+  })).sort((a, b) => a.account.localeCompare(b.account) || a.date.localeCompare(b.date));
+}
+
+export async function download(user: SessionUser, jobId: string, groupId: string): Promise<{ name: string; buffer: Buffer }> {
+  const { row, data } = load(user, jobId);
+  if (data.purged) throw new HttpError(410, 'Los movimientos de esta carga ya se borraron. Volvé a subir los PDF.');
+  const g = data.groups.find(x => x.id === groupId);
+  if (!g?.templateId || !row.client_id) throw new HttpError(400, 'Falta el Excel modelo de esta salida.');
+  const template = templateOf(g.templateId)!;
+  const client = one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id)!;
+  const labels = new Set(template.structure.columns.map(c => c.label));
+  const rules = rulesFor(user.studio_id, row.client_id);
+  const sheets: OutputSheet[] = [];
+  const byAccount = new Map<string, Statement[]>();
+  for (const s of statementsOf(data, g)) byAccount.set(s.accountNumber, [...(byAccount.get(s.accountNumber) || []), s]);
+  const multi = byAccount.size > 1;
+  for (const [account, list] of byAccount) {
+    list.sort((a, b) => a.periodFrom.localeCompare(b.periodFrom));
+    for (const s of list) {
+      let running = s.opening;
+      const months = [...new Set(s.movements.map(m => m.date.slice(0, 7)))].sort();
+      for (const period of months) {
+        const rows = s.movements.filter(m => m.date.startsWith(period));
+        const opening = running;
+        const closing = opening === null ? null : Math.round(rows.reduce((t, m) => t + m.credit - m.debit, opening) * 100) / 100;
+        running = closing;
+        const label = monthLabel(period);
+        sheets.push({
+          name: (multi ? `${label} ${account}` : label).replace(/^(\w)(\w*)/, (_m, a: string, b: string) => a + b.toLowerCase()),
+          period, opening, closing,
+          rows: rows.map(m => {
+            const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
+            const column = c.column ?? c.suggestion?.column ?? null;
+            return { date: m.date, description: m.description, amount: m.debit || m.credit, column, pending: !c.column,
+              note: c.column ? undefined : `Sin confirmar en Folio${c.suggestion ? `: sugerido ${c.suggestion.column}` : ''}.` };
+          }),
+        });
+      }
+    }
+  }
+  const model = fs.readFileSync(template.file);
+  const buffer = await buildWorkbook(model, template.structure, sheets, client.name);
+  run('UPDATE jobs SET downloaded = ? WHERE id = ?', now(), jobId);
+  const months = [...new Set(sheets.map(s => s.period))];
+  return { name: fileNameOf(client.name, g, months), buffer };
+}
+
+/** Privacidad: después de descargar, los movimientos se borran pasado el plazo. Quedan reglas y modelos. */
+export function purgeOldJobs() {
+  const limit = new Date(Date.now() - retentionHours * 3600e3).toISOString();
+  for (const row of all<JobRow>('SELECT * FROM jobs WHERE downloaded IS NOT NULL AND downloaded < ?', limit)) {
+    const data = JSON.parse(row.data) as JobData;
+    if (data.purged) continue;
+    for (const s of data.statements) s.movements = [];
+    data.ai = {}; data.answers = {}; data.purged = true;
+    run('UPDATE jobs SET data = ? WHERE id = ?', JSON.stringify(data), row.id);
+  }
+}

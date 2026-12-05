@@ -1,0 +1,141 @@
+// Tipos compartidos entre el servidor y la web.
+export type Side = 'debit' | 'credit';
+export type Currency = 'ARS' | 'USD';
+export type PlanId = 'starter' | 'estudio' | 'grande';
+
+export type Plan = {
+  id: PlanId;
+  name: string;
+  priceUsd: number;
+  statementsPerYear: number;
+  users: number | null;
+  aiBudgetUsd: number;
+  highlight?: boolean;
+};
+
+export type TemplateColumn = { col: string; label: string; side: Side };
+export type TemplateStructure = {
+  sheet: string;
+  headerRow: number;
+  firstDataRow: number;
+  dateCol: string;
+  descCol: string;
+  columns: TemplateColumn[];
+  openingCell?: string | null;
+  closingCell?: string | null;
+  periodCell?: string | null;
+  clientCell?: string | null;
+};
+
+export type SuggestionSource = 'cliente' | 'estudio' | 'tipo' | 'parecido' | 'ia';
+export type Suggestion = { column: string; source: SuggestionSource; confidence: number; reason: string };
+
+export type QuestionView = {
+  id: string;
+  key: string;
+  side: Side;
+  groupId: string;
+  text: string;
+  count: number;
+  total: number;
+  examples: { date: string; amount: number }[];
+  suggestion: Suggestion | null;
+  hard: boolean;
+  answer: string | null;
+};
+
+export type StatementView = {
+  id: string;
+  fileName: string;
+  bankName: string;
+  accountNumber: string;
+  currency: Currency;
+  periodFrom: string;
+  periodTo: string;
+  months: string[];
+  movements: number;
+  opening: number | null;
+  closing: number | null;
+  difference: number | null;
+};
+
+export type GroupView = {
+  id: string;
+  bankKey: string;
+  bankName: string;
+  currency: Currency;
+  accounts: string[];
+  months: string[];
+  template: { id: string; name: string; structure: TemplateStructure; learnedRules: number; inherited: boolean } | null;
+  movements: number;
+  classified: number;
+  pending: number;
+  balancesOk: boolean;
+  fileName: string;
+};
+
+export type MessageView = {
+  id: string;
+  role: 'folio' | 'user';
+  kind: 'text' | 'files' | 'error';
+  text: string;
+  files?: { name: string; kind: 'pdf' | 'xlsx' | 'other' }[];
+  created: string;
+};
+
+export type JobStatus = 'empty' | 'needs_template' | 'questions' | 'ready';
+export type JobView = {
+  id: string;
+  title: string;
+  status: JobStatus;
+  client: { id: string; name: string; cuit: string | null } | null;
+  statements: StatementView[];
+  groups: GroupView[];
+  questions: QuestionView[];
+  messages: MessageView[];
+  studioTemplates: { id: string; name: string; clientName: string | null; bankName: string; currency: Currency }[];
+  ai: { mode: 'openai' | 'local'; model: string; jobCostUsd: number };
+  created: string;
+  updated: string;
+};
+
+export type MovementView = {
+  date: string;
+  description: string;
+  debit: number;
+  credit: number;
+  account: string;
+  column: string | null;
+  source: SuggestionSource | 'pendiente' | 'respuesta';
+  questionId: string;
+};
+
+export type JobListItem = { id: string; title: string; status: JobStatus; updated: string; clientName: string | null };
+export type ClientView = {
+  id: string;
+  name: string;
+  cuit: string | null;
+  accounts: { bankName: string; number: string; currency: Currency }[];
+  templates: { id: string; name: string; bankName: string; currency: Currency }[];
+  rules: number;
+  lastJob: { id: string; updated: string } | null;
+};
+
+export type Me = {
+  user: { id: string; name: string; email: string; role: 'owner' | 'member' };
+  studio: { id: string; name: string; plan: Plan };
+  usage: { statementsThisYear: number; aiUsdThisMonth: number };
+};
+
+export type UsageView = {
+  month: string;
+  plan: Plan;
+  statementsThisYear: number;
+  aiUsdThisMonth: number;
+  aiMode: 'openai' | 'local';
+  model: string;
+  prices: { inputPerMillion: number; outputPerMillion: number };
+  byOperation: { operation: string; calls: number; inputTokens: number; outputTokens: number; costUsd: number }[];
+  statementsThisMonth: number;
+  costPerStatement: number | null;
+};
