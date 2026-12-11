@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, Users, Building2, Gauge, LogOut, Menu, Trash2 } from 'lucide-react';
+import { Plus, Users, Building2, Gauge, LogOut, Menu, Trash2, KeyRound, ShieldCheck, ArrowLeft } from 'lucide-react';
 import { api } from './api';
 import { Brand, initials } from './ui';
 import { go, type Route } from './main';
 import type { JobListItem, Me } from '../shared/types';
 import { JobScreen } from './JobView';
 import { ClientsPage, PlanPage, TeamPage } from './Pages';
+import { AccountPage } from './Account';
 
 const statusLabel: Record<string, string> = { empty: 'Sin archivos', needs_template: 'Falta el modelo', questions: 'Con dudas', ready: 'Lista' };
 
@@ -24,6 +25,7 @@ export function Workspace({ me, route, refreshMe }: { me: Me; route: Route; refr
   const used = me.usage.statementsThisYear;
   const pct = Math.min(100, (used / plan.statementsPerYear) * 100);
 
+  const backToAdmin = async () => { await api('/api/admin/act', { body: { studioId: null } }); await refreshMe(); go('/admin'); };
   const logout = async () => { await api('/api/logout', { body: {} }); window.location.hash = '/'; window.location.reload(); };
   const remove = async (id: string) => {
     if (!confirm('¿Borrar esta carga? Se eliminan sus movimientos; lo aprendido y los modelos se conservan.')) return;
@@ -36,6 +38,7 @@ export function Workspace({ me, route, refreshMe }: { me: Me; route: Route; refr
   if (section === 'clientes') content = <ClientsPage />;
   else if (section === 'plan') content = <PlanPage me={me} refreshMe={refreshMe} />;
   else if (section === 'equipo') content = <TeamPage me={me} />;
+  else if (section === 'cuenta') content = <AccountPage me={me} />;
   else content = <JobScreen key={jobId || 'new'} jobId={jobId} me={me} onChanged={refreshAll} onMenu={() => setMenu(true)} />;
 
   return (
@@ -67,15 +70,24 @@ export function Workspace({ me, route, refreshMe }: { me: Me; route: Route; refr
           </div>
           <button className={'side-item' + (section === 'plan' ? ' active' : '')} onClick={() => go('/app/plan')}><Gauge size={16} /><span className="title">Plan y consumo</span></button>
           <button className={'side-item' + (section === 'equipo' ? ' active' : '')} onClick={() => go('/app/equipo')}><Users size={16} /><span className="title">Equipo</span></button>
+          {me.user.admin && <button className="side-item" onClick={() => void backToAdmin()}><ShieldCheck size={16} /><span className="title">Panel de administración</span></button>}
           <div className="user-row">
             <span className="avatar">{initials(me.user.name)}</span>
             <div className="who"><div>{me.user.name}</div><small>{me.studio.name}</small></div>
+            <button className="icon-btn" onClick={() => go('/app/cuenta')} aria-label="Mi cuenta" title="Mi cuenta y contraseña"><KeyRound size={16} /></button>
             <button className="icon-btn" onClick={() => void logout()} aria-label="Cerrar sesión" title="Cerrar sesión"><LogOut size={16} /></button>
           </div>
         </div>
       </aside>
       <div className={'scrim' + (menu ? ' open' : '')} onClick={() => setMenu(false)} />
       <main className="main">
+        {me.user.admin && (
+          <div className="acting-bar" role="status">
+            <ShieldCheck size={15} />
+            <span>{me.acting ? <>Estás dentro de <strong>{me.studio.name}</strong> como administrador. Lo que hagas queda en este estudio.</> : <>Tu espacio de prueba. Lo que cargues acá no lo ve ningún estudio.</>}</span>
+            <button className="btn small" onClick={() => void backToAdmin()}><ArrowLeft size={14} /> Volver al panel</button>
+          </div>
+        )}
         {section && section !== 'carga' && (
           <div className="main-head mobile-only">
             <button className="icon-btn" onClick={() => setMenu(true)} aria-label="Abrir menú"><Menu size={18} /></button>

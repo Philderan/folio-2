@@ -5,7 +5,8 @@ import { all, id, now, one, run, tx } from './db.js';
 import { dataDir, aiMode, ai, retentionHours } from './config.js';
 import { HttpError } from './errors.js';
 import { readPdf } from './pdf/reader.js';
-import { analyzeTemplate, learnFromWorkbook, loadWorkbook, makeModel, cellText } from './excel/template.js';
+import ExcelJS from 'exceljs';
+import { analyzeTemplate, inferSides, learnFromWorkbook, loadWorkbook, makeModel, findIdentityCells, accountsInWorkbook, headerWords } from './excel/template.js';
 import { buildWorkbook, monthLabel, type OutputSheet } from './excel/output.js';
 import { useAI, jobCost, type AIContext } from './ai/index.js';
 import { learnAnswer, learnEntries, rulesFor, suggestLocally } from './rules.js';
@@ -192,8 +193,25 @@ function updateTitle(row: JobRow, data: JobData) {
   row.title = [client?.name, banks, period].filter(Boolean).join(' · ') || 'Nueva carga';
 }
 
-async function addExcel(user: SessionUser, row: JobRow, data: JobData, name: string, buffer: Buffer, ctx: AIContext, targetGroupId?: string) {
+/**
+ * A qué salida (banco + moneda) corresponde un Excel: primero por los números de cuenta que tiene escritos,
+ * después por pistas de moneda en el nombre del archivo o en los títulos, y si no, la primera que falta.
+ */
+function pickGroup(data: JobData, wb: ExcelJS.Workbook, fileName: string): Group {
   const waiting = data.groups.filter(g => !g.templateId);
+  const pool = waiting.length ? waiting : data.groups;
+  const accountsOf = (g: Group) => statementsOf(data, g).map(s => s.accountNumber);
+  const found = accountsInWorkbook(wb, pool.flatMap(accountsOf));
+  const byAccount = pool.filter(g => accountsOf(g).some(a => found.has(a)));
+  if (byAccount.length) return byAccount[0];
+  const words = (fileName + ' ' + headerWords(wb)).toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+  const usd = /DOLAR|U\$S|U\$D|\bUSD\b|\bUS\$/.test(words);
+  const ars = /\bPESOS\b|\bARS\b/.test(words);
+  if (usd !== ars) return pool.find(g => (g.currency === 'USD') === usd) || pool[0];
+  return pool[0];
+}
+
+async function addExcel(user: SessionUser, row: JobRow, data: JobData, name: string, buffer: Buffer, ctx: AIContext, targetGroupId?: string) {
   if (!data.groups.length) {
     const file = path.join(dataDir, 'templates', `pending-${id()}.xlsx`);
     fs.writeFileSync(file, buffer);
@@ -203,13 +221,12 @@ async function addExcel(user: SessionUser, row: JobRow, data: JobData, name: str
   }
   const wb = await loadWorkbook(buffer);
   let group = targetGroupId ? data.groups.find(g => g.id === targetGroupId) : undefined;
-  if (!group) {
-    const text = wb.worksheets.slice(0, 2).flatMap(ws => { const t: string[] = []; ws.eachRow((r, n) => { if (n < 24) r.eachCell(c => { t.push(cellText(c.value)); }); }); return t; }).join(' ').toUpperCase();
-    const hintUsd = /DOLAR|U\$S|USD/.test(text);
-    const pool = waiting.length ? waiting : data.groups;
-    group = pool.find(g => (g.currency === 'USD') === hintUsd) || pool[0];
-  }
+  if (!group) group = pickGroup(data, wb, name);
   const structure = await analyzeTemplate(wb, name, ctx);
+  const clientName = one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id)?.name || '';
+  const allAccounts = data.statements.map(st => st.accountNumber);
+  Object.assign(structure, findIdentityCells(wb, structure, clientName, allAccounts));
+  inferSides(wb, structure);
   const learned = learnFromWorkbook(wb, structure);
   const learnedRules = learnEntries(user.studio_id, row.client_id!, learned);
   const model = await makeModel(await loadWorkbook(buffer), structure);
@@ -309,10 +326,12 @@ async function classify(user: SessionUser, row: JobRow, data: JobData, ctx: AICo
     const examples = [...rules.client.values(), ...rules.studio.values()].filter(r => labels.has(r.column_label) && r.example)
       .slice(0, 50).map(r => ({ text: r.example, side: r.side, column: r.column_label }));
     const entries = [...ask.entries()];
-    for (let i = 0; i < entries.length; i += 60) {
-      const batch = entries.slice(i, i + 60);
-      const counts = new Map<string, number>();
-      for (const s of statementsOf(data, g)) for (const m of s.movements) { const k = qid(g.id, m.key, m.side); counts.set(k, (counts.get(k) || 0) + 1); }
+    const counts = new Map<string, number>();
+    for (const s of statementsOf(data, g)) for (const m of s.movements) { const k = qid(g.id, m.key, m.side); counts.set(k, (counts.get(k) || 0) + 1); }
+    const batches: (typeof entries)[] = [];
+    for (let i = 0; i < entries.length; i += 60) batches.push(entries.slice(i, i + 60));
+    // Los lotes van en paralelo para no hacer esperar a la empleada (ni al proxy del servidor).
+    await Promise.all(batches.map(async batch => {
       const result = await useAI(ctx, 'sugerir columnas', engine => engine.classify({
         bankName: g.bankName,
         columns: template.structure.columns,
@@ -324,7 +343,7 @@ async function classify(user: SessionUser, row: JobRow, data: JobData, ctx: AICo
         if (!entry) continue;
         data.ai[entry[0]] = { column: item.column && labels.has(item.column) ? item.column : null, type: item.type, confidence: Math.max(0, Math.min(1, item.confidence)), reason: item.reason };
       }
-    }
+    }));
   }
 }
 
@@ -517,7 +536,7 @@ export async function download(user: SessionUser, jobId: string, groupId: string
         const label = monthLabel(period);
         sheets.push({
           name: (multi ? `${label} ${account}` : label).replace(/^(\w)(\w*)/, (_m, a: string, b: string) => a + b.toLowerCase()),
-          period, opening, closing,
+          period, account, opening, closing,
           rows: rows.map(m => {
             const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
             const column = c.column ?? c.suggestion?.column ?? null;

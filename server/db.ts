@@ -36,6 +36,19 @@ CREATE TABLE IF NOT EXISTS statement_usage (studio_id TEXT NOT NULL, account_id 
   month TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY (studio_id, account_id, period));
 `);
 
+// Migraciones simples para bases ya creadas.
+function addColumn(table: string, column: string, definition: string) {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!columns.some(c => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+addColumn('users', 'must_change', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('users', 'last_login', 'TEXT');
+addColumn('sessions', 'acting_studio_id', 'TEXT');
+addColumn('studios', 'active', 'INTEGER NOT NULL DEFAULT 1');
+
+/** Estudio interno de los administradores de Folio (no se lista ni se cobra; sirve de espacio de prueba). */
+export const ADMIN_STUDIO = 'folio-admin';
+
 export const id = () => randomUUID();
 export const now = () => new Date().toISOString();
 export const month = (date = new Date()) => date.toISOString().slice(0, 7);

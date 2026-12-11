@@ -19,6 +19,8 @@ npm start                 # http://localhost:3000
 
 Desarrollo con recarga: `npm run dev` (API en :3000, web en :5173).
 
+Crear el administrador (en la carpeta del proyecto): `npm run admin -- tu@correo.com "Tu nombre"`. Imprime una contraseña temporal; desde `/#/admin` se crean estudios y usuarios. Servidor, nginx y `.env`: [docs/DEPLOY.md](docs/DEPLOY.md).
+
 Sin `OPENAI_API_KEY` (o con `FOLIO_AI=local`) Folio usa su motor local, sin costo, y registra cuánto hubiera costado con OpenAI.
 
 Los datos quedan en `data/` (SQLite y modelos de Excel). `data/` no entra en Git.
@@ -27,12 +29,13 @@ Los datos quedan en `data/` (SQLite y modelos de Excel). `data/` no entra en Git
 
 `demo/` tiene archivos **ficticios** (`npm run demo:files` los regenera):
 
-1. Registrarse con cualquier plan.
+1. Como administrador, crear un estudio y entrar con "Entrar" (o con `FOLIO_SIGNUP=open`, registrarse desde la web).
 2. Nueva carga → subir `1-acme-banco-pampa-2026-07.pdf`.
 3. Cuando lo pida, subir `2-acme-banco-pampa-2025-conciliado.xlsx` (el "Excel del año pasado").
 4. Contestar las dudas (combo o chat: "las transferencias de rivera son cobros") y descargar.
 5. Subir agosto a noviembre en la misma carga: no debería preguntar nada.
 6. Nueva carga → `3-rivera-banco-litoral-2026-07.pdf` → "Usar ese formato": solo pregunta transferencias y conceptos propios.
+7. Forma de Macro (3 cuentas, pesos y dólares): nueva carga y subir juntos `4-demo-macro-2026-07.pdf`, `5-demo-macro-pesos-2025.xlsx` y `6-demo-macro-dolares-2025.xlsx`. Sale listo, sin dudas.
 
 ## Verificar
 
@@ -47,4 +50,5 @@ npm run verify    # tipos + pruebas + build
 - `server/` API Express: `auth`, `jobs` (flujo de una carga), `rules` (memoria), `pdf/` (lectura), `excel/` (modelo y salida), `ai/` (OpenAI y motor local).
 - `src/` React: `Public` (landing, ingreso, alta), `Workspace` (barra lateral), `JobView` (chat de carga), `Pages` (clientes, plan, equipo).
 - `shared/` tipos, planes y diccionario de conceptos.
-- `tests/` pruebas con PDF y Excel ficticios generados en el momento.
+- `server/admin.ts` y `src/Admin.tsx`: panel del administrador.
+- `tests/` pruebas con PDF y Excel ficticios generados en el momento (incluida la forma de Macro).

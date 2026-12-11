@@ -47,3 +47,15 @@ export async function extractLines(buffer: Buffer): Promise<Line[]> {
 }
 
 export const plain = (s: string) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase();
+
+/** Texto del renglón separando con " | " los bloques que están lejos entre sí (columnas del encabezado). */
+export function segmentedText(line: Line, gap = 18): string {
+  let out = '';
+  let end = -Infinity;
+  for (const t of line.tokens) {
+    if (out) out += t.x - end > gap ? ' | ' : ' ';
+    out += t.text;
+    end = t.x + t.w;
+  }
+  return out;
+}

@@ -81,28 +81,56 @@ export function analyzeGrid(sheet: string, grid: string): TemplateStructure | nu
   return null;
 }
 
+// Bancos argentinos conocidos: el nombre suele estar en el logo (imagen) y aparecer como texto solo al pie.
+const BANKS: [RegExp, string][] = [
+  [/\bMACRO\b/, 'Banco Macro'], [/GALICIA/, 'Banco Galicia'], [/SANTANDER/, 'Banco Santander'], [/\bBBVA\b|FRANCES/, 'BBVA'],
+  [/NACION ARGENTINA|BANCO NACION|\bBNA\b/, 'Banco Nación'], [/PROVINCIA DE BUENOS AIRES|BANCO PROVINCIA/, 'Banco Provincia'],
+  [/\bICBC\b/, 'ICBC'], [/CREDICOOP/, 'Banco Credicoop'], [/PATAGONIA/, 'Banco Patagonia'], [/SUPERVIELLE/, 'Banco Supervielle'],
+  [/HIPOTECARIO/, 'Banco Hipotecario'], [/BANCO CIUDAD|CIUDAD DE BUENOS AIRES/, 'Banco Ciudad'], [/BANCO DE SANTA FE|NUEVO BANCO DE SANTA FE/, 'Banco de Santa Fe'],
+  [/BANCO DE ENTRE RIOS|NUEVO BANCO DE ENTRE RIOS/, 'Banco de Entre Ríos'], [/BANCO DE CORDOBA|BANCOR\b/, 'Bancor'], [/COMAFI/, 'Banco Comafi'],
+  [/\bHSBC\b/, 'HSBC'], [/\bITAU\b/, 'Banco Itaú'], [/BRUBANK/, 'Brubank'], [/BANCO DEL SOL/, 'Banco del Sol'], [/COLUMBIA/, 'Banco Columbia'],
+];
+
+function bankNameOf(up: string[]): string {
+  // Los renglones de movimientos (empiezan con fecha) pueden nombrar otros bancos.
+  const candidates = up.filter(l => !/^\d{1,2}[\/\-.]\d{1,2}/.test(l));
+  for (const [re, name] of BANKS) if (candidates.some(l => re.test(l))) return name;
+  const line = candidates.find(l => /\bBANCO\s+[A-Z]/.test(l));
+  if (!line) return 'Banco sin identificar';
+  const raw = /\bBANCO\s+(DE\s+LA\s+|DEL\s+|DE\s+)?[A-Z]+/.exec(line)![0];
+  return raw.replace(/\b\w+/g, w => w[0] + w.slice(1).toLowerCase());
+}
+
 export const localEngine: AIEngine = {
   mode: 'local',
   model: 'motor local',
   async header({ text }: HeaderInput) {
     const lines = text.split('\n').map(l => l.trim()).filter(Boolean);
     const up = lines.map(strip);
-    const bankLine = up.find(l => /\bBANCO\s+[A-Z]/.test(l));
-    const bankName = bankLine ? (/\bBANCO\s+(DE\s+LA\s+|DEL\s+|DE\s+)?[A-Z]+/.exec(bankLine)![0]) : 'Banco sin identificar';
+    const bankName = bankNameOf(up);
     let holderName = '';
     for (let i = 0; i < up.length; i++) {
-      const m = /^(SR\(?ES\)?|SRES|SENOR(ES)?|TITULAR|RAZON SOCIAL|CLIENTE)\s*[:.]?\s*(.*)$/.exec(up[i]);
-      if (m) { holderName = (m[3] || lines[i + 1] || '').replace(/\b(CUIT|C\.U\.I\.T).*$/i, '').trim(); if (holderName) break; }
+      const m = /^(SR\(?ES\)?|SRES|SENOR(?:ES)?|TITULAR(?:ES)?|RAZON SOCIAL|CLIENTE)\s*[:.]?\s*(.*)$/.exec(up[i]);
+      if (!m) continue;
+      // Lo que está a la derecha en otra columna (sucursal, domicilio) no es el titular.
+      const rest = lines[i].slice(lines[i].length - m[2].length).trim();
+      const sameLine = rest.startsWith('|') ? '' : rest.split(' | ')[0];
+      const candidate = sameLine.trim() || (lines[i + 1] || '').split(' | ')[0];
+      holderName = candidate.replace(/\b(CUIT|C\.U\.I\.T).*$/i, '').replace(/^[\s:.|-]+/, '').trim();
+      if (holderName) break;
     }
-    const cuits = findCuits(text);
+    // CUIT del banco: el que está en el mismo renglón que su nombre.
+    const bankCuits = new Set(findCuits(up.filter(l => /\bBANCO\b|S\.A\./.test(l) && !l.includes(strip(holderName || '#'))).join(' ')));
+    const cuits = findCuits(text.replace(/ \| /g, ' ')).filter(c => !bankCuits.has(c));
     const holderIndex = holderName ? up.findIndex(l => l.includes(strip(holderName))) : -1;
-    const afterHolder = holderIndex >= 0 ? findCuits(lines.slice(holderIndex, holderIndex + 3).join(' ')) : [];
+    const plainLines = lines.map(l => l.replace(/ \| /g, ' '));
+    const afterHolder = holderIndex >= 0 ? findCuits(plainLines.slice(holderIndex, holderIndex + 4).join(' ')).filter(c => !bankCuits.has(c)) : [];
     const accounts: { number: string; currency: 'ARS' | 'USD' }[] = [];
-    for (const line of lines) {
+    for (const line of plainLines.filter(l => !/^\d{1,2}[\/\-.]\d{1,2}/.test(l))) {
       const m = /(CUENTA|CTA|CAJA DE AHORRO|C\.C\.|CC)\b[^\d]*?([\d][\d\-\/.]{3,}\d)/i.exec(line);
       if (m && m[2].replace(/\D/g, '').length !== 22 && !accounts.some(a => a.number === m[2])) accounts.push({ number: m[2], currency: currencyOf(line) || 'ARS' });
     }
-    const result = { bankName: bankName.replace(/\b\w+/g, w => w[0] + w.slice(1).toLowerCase()), holderName: holderName || 'Cliente sin nombre', holderCuit: afterHolder[0] || cuits[0] || null, accounts };
+    const result = { bankName, holderName: holderName || 'Cliente sin nombre', holderCuit: afterHolder[0] || cuits[0] || null, accounts };
     return { result, usage: estimate(text, result) };
   },
   async template({ sheets }: TemplateInput) {

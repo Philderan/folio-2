@@ -3,14 +3,16 @@ import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
-import { addMember, loadUser, login, logout, requireUser, signup } from './auth.js';
+import { addMember, changePassword, loadUser, login, logout, requireUser, signup } from './auth.js';
+import { adminRoutes } from './admin.js';
 import { HttpError } from './errors.js';
 import { all, month, one, run } from './db.js';
 import { plans, planById, isPlan } from '../shared/plans.js';
 import { addFiles, answer, chat, createJob, deleteJob, download, listJobs, movements, setColumnSide, useStudioTemplate, view } from './jobs.js';
 import { studioSpend } from './ai/index.js';
-import { aiMode, ai } from './config.js';
-import type { ClientView, Me, UsageView } from '../shared/types.js';
+import { aiMode, ai, signupOpen, contact } from './config.js';
+import type { ClientView, Me, PublicConfig, UsageView } from '../shared/types.js';
+import type { SessionUser } from './auth.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024, files: 60 } });
 type Handler = (req: Request, res: Response) => unknown;
@@ -20,13 +22,13 @@ const route = (fn: Handler) => async (req: Request, res: Response, next: NextFun
 // multer entrega los nombres en latin1.
 const fixName = (name: string) => Buffer.from(name, 'latin1').toString('utf8');
 
-function me(userId: string): Me {
-  const u = one<{ id: string; name: string; email: string; role: 'owner' | 'member'; studio_id: string; studio: string; plan: string }>(
-    'SELECT u.id, u.name, u.email, u.role, u.studio_id, s.name AS studio, s.plan FROM users u JOIN studios s ON s.id = u.studio_id WHERE u.id = ?', userId)!;
+function me(user: SessionUser): Me {
+  const s = one<{ name: string; plan: string }>('SELECT name, plan FROM studios WHERE id = ?', user.studio_id)!;
   return {
-    user: { id: u.id, name: u.name, email: u.email, role: u.role },
-    studio: { id: u.studio_id, name: u.studio, plan: planById(u.plan) },
-    usage: { statementsThisYear: statementsThisYear(u.studio_id), aiUsdThisMonth: studioSpend(u.studio_id) },
+    user: { id: user.id, name: user.name, email: user.email, role: user.role, admin: user.admin, mustChange: user.mustChange },
+    studio: { id: user.studio_id, name: s.name, plan: planById(s.plan) },
+    usage: { statementsThisYear: statementsThisYear(user.studio_id), aiUsdThisMonth: studioSpend(user.studio_id) },
+    acting: user.acting,
   };
 }
 const statementsThisYear = (studioId: string) =>
@@ -42,19 +44,23 @@ export function createApp() {
   app.post('/api/signup', route((req, res) => { signup(res, req.body); return { ok: true }; }));
   app.post('/api/login', route((req, res) => { login(res, req.body); return { ok: true }; }));
   app.post('/api/logout', route((req, res) => { logout(req, res); return { ok: true }; }));
-  app.get('/api/me', route(req => (req.user ? me(req.user.id) : { user: null })));
+  app.get('/api/me', route(req => (req.user ? me(req.user) : { user: null })));
+  app.get('/api/config', route((): PublicConfig => ({ signupOpen, contact })));
+  app.post('/api/password', route(req => { changePassword(req, req.body || {}); return me({ ...req.user!, mustChange: false }); }));
+  adminRoutes(app, route);
 
   app.get('/api/team', route(req => {
     const user = requireUser(req);
     return all('SELECT id, name, email, role, created FROM users WHERE studio_id = ? ORDER BY created', user.studio_id);
   }));
-  app.post('/api/team', route(req => { addMember(requireUser(req), req.body); return { ok: true }; }));
+  app.post('/api/team', route(req => ({ credentials: addMember(requireUser(req), req.body || {}) })));
   app.put('/api/studio/plan', route(req => {
     const user = requireUser(req);
     if (user.role !== 'owner') throw new HttpError(403, 'Solo la persona titular puede cambiar el plan.');
+    if (!signupOpen && !user.admin) throw new HttpError(403, 'Para cambiar de plan escribinos: lo activamos nosotros mientras no haya cobro en línea.');
     if (!isPlan(req.body?.plan)) throw new HttpError(400, 'Plan inválido.');
     run('UPDATE studios SET plan = ? WHERE id = ?', req.body.plan, user.studio_id);
-    return me(user.id);
+    return me(user);
   }));
 
   app.get('/api/usage', route(req => {

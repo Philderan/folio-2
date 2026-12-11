@@ -13,13 +13,27 @@ Folio convierte los PDF digitales de los resúmenes bancarios de los clientes de
 
 ## 2. Caso de uso completo: de la compra a dos clientes cargados
 
-### 2.1 Compra y alta (una vez por estudio)
+### 2.1 Alta del estudio (una vez por estudio)
 
-1. **Landing** (`#/`): explica el producto con una vista tipo chat y muestra los 3 planes.
-2. **Elegir plan** → `#/registro?plan=estudio`. Paso 1: plan. Paso 2: nombre del estudio, nombre de la persona, email y contraseña (mínimo 8).
-   Hoy no se cobra: el alta queda activa ("versión de prueba"). El cobro (Mercado Pago o Stripe) es un pendiente.
-3. Quien da de alta es **dueño** del estudio. Desde **Equipo** suma empleados (email + contraseña inicial) hasta el límite del plan.
-4. El estudio arranca **vacío**: sin clientes, sin bancos propios, sin reglas. No hay nada precargado.
+Mientras no haya cobro en línea, **el alta la hace el administrador de Folio** (`FOLIO_SIGNUP=closed`, valor por defecto):
+
+1. **Landing** (`#/`): explica el producto y muestra los planes. Los botones dicen "Pedir acceso" / "Consultar" y llevan al contacto configurado (`FOLIO_CONTACT`: WhatsApp o correo).
+2. El administrador entra a **`#/admin`** y crea el estudio: nombre, plan y titular (nombre y correo). Folio genera una **contraseña temporal** y muestra un mensaje listo para copiar y mandar.
+3. La titular ingresa con la temporal y **Folio le pide elegir su propia contraseña** antes de seguir.
+4. La titular (o el administrador) suma al equipo desde **Equipo**: también reciben contraseña temporal y la cambian al primer ingreso. Cada persona puede cambiar su contraseña desde el ícono de llave (Mi cuenta).
+5. El estudio arranca **vacío**: sin clientes, sin bancos propios, sin reglas.
+
+Con `FOLIO_SIGNUP=open` vuelve el alta libre desde la web (`#/registro`), pensada para cuando haya cobro integrado.
+
+### 2.1.b Panel del administrador
+
+- Lista de estudios con usuarios, clientes, resúmenes del año contra la cuota, costo de IA del mes y última actividad.
+- Crear estudio con titular; agregar usuarios (titular o usuario); generar contraseña nueva (cierra sus sesiones); quitar acceso; cambiar plan; suspender o reactivar un estudio.
+- **Entrar** a un estudio: el administrador ve y usa Folio como ese estudio (una franja ámbar lo recuerda) para probar o ayudar; "Volver al panel" sale.
+- **Mi espacio de prueba**: un estudio interno del administrador, que no se lista ni ve nadie más.
+- El primer administrador se crea en el servidor con `npm run admin -- correo "Nombre"` (ver `docs/DEPLOY.md`).
+
+**Cobro (pendiente):** la opción natural en Argentina son las suscripciones de Mercado Pago (débito mensual con tarjeta), con alta automática del estudio al confirmarse el pago. Hasta entonces, el plan lo cambia el administrador y la pantalla "Plan y consumo" ofrece "Pedir el cambio".
 
 ### 2.2 Primera carga de un cliente (cliente A)
 
@@ -32,9 +46,11 @@ La pantalla principal es un chat, como cualquier asistente de IA: una conversaci
    - Detecta titular y CUIT → **crea el cliente** si no existe (o lo asocia si ya existe por CUIT o nombre).
    - Detecta cuentas y moneda → crea las cuentas.
    - Controla que saldo inicial + movimientos = saldo final y lo informa ("Saldos ✓" o la diferencia).
-4. Si el estudio todavía no tiene formato para ese cliente, banco y moneda, Folio pide **el Excel conciliado del año pasado** (tarjeta "Falta el Excel modelo"). Si el estudio ya tiene un formato de otro cliente, ofrece "Usar ese formato".
+4. Si el estudio todavía no tiene formato para ese cliente, banco y moneda, Folio pide **el Excel conciliado del año pasado** (uno por moneda: si el PDF trae pesos y dólares, pide los dos; se pueden subir juntos con el PDF) (tarjeta "Falta el Excel modelo"). Si el estudio ya tiene un formato de otro cliente, ofrece "Usar ese formato".
 5. Con el Excel del año pasado Folio:
-   - entiende la estructura (hoja, fila de títulos, columna de fecha y de concepto, celdas de período y saldos), con IA y, si falla, con heurística local;
+   - reconoce a qué moneda corresponde cada Excel por los números de cuenta escritos en sus hojas (y si no, por "USD"/"Pesos" en el nombre o los títulos);
+   - entiende la estructura (hoja, fila de títulos, columna de fecha y de concepto, celdas de período, saldos, cliente y número de cuenta), con IA y, si falla, con heurística local;
+   - deduce si cada columna es entrada o salida de dinero con los saldos de cada hoja (saldo inicial + entradas − salidas = saldo final), sin depender del título;
    - **aprende** cada concepto del año pasado → columna (mayoría ≥ 75 %), para el cliente;
    - lo genérico (IVA, Ley 25.413, SIRCREB, comisiones, FCI…) lo aprende también **para el estudio**;
    - guarda el Excel como **modelo** (formato, fórmulas y estilos; sin datos).
@@ -143,4 +159,6 @@ Volver a subir el mismo período de la misma cuenta no consume cuota. Al superar
 - Falta prueba real con la clave de OpenAI (solo se probó el motor local, sin costo).
 - El Excel de salida copia formato, estilos y fórmulas de la hoja modelo con ExcelJS; hay que verificar en Excel real formatos condicionales, validaciones y otros detalles.
 - No se puede todavía volver a subir un Excel corregido a mano para que Folio aprenda de él.
+- Folio ignora lo que haya debajo de la fila 5.000 de cada hoja del Excel (celdas sueltas o formato hasta la última fila, como en la planilla real de Macro). Con eso, una planilla de 36 hojas se procesa en segundos; antes dejaba al servidor sin memoria.
+- Los nombres de las hojas de salida son "Julio 2026" (o "Julio 2026 3-999999/9" si hay varias cuentas), no los del modelo ("07 1"). A confirmar si importa.
 - Sin cobro integrado, sin recuperación de contraseña, sin auditoría.

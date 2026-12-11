@@ -25,6 +25,7 @@ export type TemplateStructure = {
   closingCell?: string | null;
   periodCell?: string | null;
   clientCell?: string | null;
+  accountCell?: string | null;
 };
 
 export type SuggestionSource = 'cliente' | 'estudio' | 'tipo' | 'parecido' | 'ia';
@@ -122,10 +123,22 @@ export type ClientView = {
 };
 
 export type Me = {
-  user: { id: string; name: string; email: string; role: 'owner' | 'member' };
+  user: { id: string; name: string; email: string; role: 'owner' | 'member'; admin: boolean; mustChange: boolean };
   studio: { id: string; name: string; plan: Plan };
   usage: { statementsThisYear: number; aiUsdThisMonth: number };
+  /** Administrador de Folio trabajando dentro de un estudio. */
+  acting: boolean;
 };
+
+export type PublicConfig = { signupOpen: boolean; contact: string };
+
+export type AdminStudio = {
+  id: string; name: string; plan: PlanId; active: boolean; created: string;
+  users: number; clients: number; statementsThisYear: number; aiUsdThisMonth: number; lastActivity: string | null;
+};
+export type AdminUser = { id: string; name: string; email: string; role: 'owner' | 'member'; mustChange: boolean; lastLogin: string | null; created: string };
+/** Respuesta de altas y restablecimientos: la contraseña temporal se muestra una sola vez. */
+export type Credentials = { email: string; password: string };
 
 export type UsageView = {
   month: string;

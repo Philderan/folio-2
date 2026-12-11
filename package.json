@@ -12,7 +12,8 @@
     "test": "NODE_OPTIONS=--disable-warning=ExperimentalWarning tsx --test tests/*.test.ts",
     "test:browser": "playwright test",
     "demo:files": "NODE_OPTIONS=--disable-warning=ExperimentalWarning tsx scripts/demo-files.ts",
-    "verify": "npm run typecheck && npm test && vite build"
+    "verify": "npm run typecheck && npm test && vite build",
+    "admin": "NODE_OPTIONS=--disable-warning=ExperimentalWarning tsx scripts/admin.ts"
   },
   "engines": {
     "node": ">=22.5"
@@ -21,6 +22,7 @@
     "cookie-parser": "^1.4.7",
     "exceljs": "^4.4.0",
     "express": "^5.3.0",
+    "jszip": "^3.10.2",
     "lucide-react": "^1.88.0",
     "multer": "^2.5.0",
     "pdfjs-dist": "^5.7.284",

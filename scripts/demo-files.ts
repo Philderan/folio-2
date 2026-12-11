@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { pampaPdf, pampaMovements, litoralPdf, lastYearWorkbook } from '../tests/fixtures.js';
+import { macroPdf, macroWorkbook } from '../tests/macro-fixtures.js';
 
 const out = path.resolve('demo');
 fs.mkdirSync(out, { recursive: true });
@@ -13,4 +14,8 @@ for (let m = 7; m <= 11; m++) {
 }
 fs.writeFileSync(path.join(out, '2-acme-banco-pampa-2025-conciliado.xlsx'), await lastYearWorkbook(2025));
 fs.writeFileSync(path.join(out, '3-rivera-banco-litoral-2026-07.pdf'), litoralPdf(2026, 7, 500_000, pampaMovements(7, true)).buffer);
+// Forma de Macro: tres cuentas (dos en pesos, una en dólares) y planillas separadas por moneda.
+fs.writeFileSync(path.join(out, '4-demo-macro-2026-07.pdf'), macroPdf(2026, 7));
+fs.writeFileSync(path.join(out, '5-demo-macro-pesos-2025.xlsx'), await macroWorkbook('ARS', 2025));
+fs.writeFileSync(path.join(out, '6-demo-macro-dolares-2025.xlsx'), await macroWorkbook('USD', 2025));
 console.log('Documentos ficticios en', out);

@@ -1,10 +1,19 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Check, FileSpreadsheet, FileText, ArrowRight, Sparkles } from 'lucide-react';
-import { api } from './api';
+import { api, contactHref, useConfig } from './api';
 import { Brand, BrandIcon } from './ui';
 import { go } from './main';
 import type { Plan } from '../shared/types';
 import { plans as defaultPlans } from '../shared/plans';
+
+/** "Empezar" si el alta está abierta; "Pedir acceso" (contacto) mientras la hace el equipo de Folio. */
+function StartLink({ plan, className, children }: { plan?: string; className: string; children?: React.ReactNode }) {
+  const config = useConfig();
+  if (config.signupOpen) return <a className={className} href={`#/registro${plan ? `?plan=${plan}` : ''}`}>{children || 'Empezar'}</a>;
+  const subject = plan ? `Quiero el plan ${plan} de Folio` : 'Quiero usar Folio';
+  const external = !!config.contact;
+  return <a className={className} href={contactHref(config.contact, subject)} {...(external ? { target: '_blank', rel: 'noreferrer' } : {})}>{plan ? 'Consultar' : 'Pedir acceso'}</a>;
+}
 
 function PublicTop({ loggedIn }: { loggedIn?: boolean }) {
   return (
@@ -13,7 +22,7 @@ function PublicTop({ loggedIn }: { loggedIn?: boolean }) {
       <nav>
         {loggedIn ? <a className="btn primary" href="#/app">Ir a mis cargas</a> : <>
           <a className="btn ghost" href="#/ingresar">Ingresar</a>
-          <a className="btn primary" href="#/registro">Empezar</a>
+          <StartLink className="btn primary" />
         </>}
       </nav>
     </header>
@@ -43,7 +52,7 @@ export function Landing({ loggedIn }: { loggedIn: boolean }) {
           <h1>Del resumen del banco <span>a tu Excel</span>, sin pasar movimiento por movimiento.</h1>
           <p>Subí los PDF del home banking y el Excel que ya usa tu estudio. Folio arma la planilla con tu formato, te pregunta solo lo que no sabe y aprende cómo lo cargan para la próxima vez.</p>
           <div className="hero-actions">
-            <a className="btn primary" href="#/registro">Empezar ahora <ArrowRight size={16} /></a>
+            <StartLink className="btn primary"><>Empezar ahora <ArrowRight size={16} /></></StartLink>
             <a className="btn" href="#planes">Ver planes</a>
           </div>
         </div>
@@ -73,11 +82,11 @@ export function Landing({ loggedIn }: { loggedIn: boolean }) {
               <h3>{p.name}</h3>
               <div className="price">US$ {p.priceUsd}<small> / mes</small></div>
               <PlanFeatures plan={p} />
-              <a className={'btn block' + (p.highlight ? ' primary' : '')} href={`#/registro?plan=${p.id}`}>Elegir {p.name}</a>
+              <StartLink className={'btn block' + (p.highlight ? ' primary' : '')} plan={p.id}>Elegir {p.name}</StartLink>
             </div>
           ))}
         </div>
-        <p className="hint" style={{ marginTop: 14 }}>Un resumen es una cuenta durante un mes. Si una cuenta trae pesos y dólares, cada moneda sale en su propio Excel. Si te quedás sin cupo, cambiás de plan cuando quieras.</p>
+        <p className="hint" style={{ marginTop: 14 }}>Un resumen es una cuenta durante un mes. Si una cuenta trae pesos y dólares, cada moneda sale en su propio Excel. Si te quedás sin cupo, pasás al plan siguiente.</p>
       </section>
       <div className="footer-note">Folio · Los PDF se procesan y los movimientos se borran después de descargar el Excel.</div>
     </div>
@@ -105,7 +114,7 @@ export function Login({ onDone }: { onDone: () => Promise<void> }) {
           <div className="field"><label htmlFor="email">Correo</label><input className="input" id="email" name="email" type="email" autoComplete="email" required /></div>
           <div className="field"><label htmlFor="password">Contraseña</label><input className="input" id="password" name="password" type="password" autoComplete="current-password" required /></div>
           <button className="btn primary block" disabled={busy}>{busy ? 'Ingresando…' : 'Ingresar'}</button>
-          <p className="hint" style={{ marginTop: 16 }}>¿Tu estudio todavía no usa Folio? <a href="#/registro">Creá la cuenta</a>.</p>
+          <p className="hint" style={{ marginTop: 16 }}>¿Tu estudio todavía no usa Folio? <StartLink className="" plan="">Pedí acceso</StartLink>.</p>
         </form>
       </div>
     </div>
@@ -113,6 +122,24 @@ export function Login({ onDone }: { onDone: () => Promise<void> }) {
 }
 
 export function Signup({ initialPlan, onDone }: { initialPlan: string; onDone: () => Promise<void> }) {
+  const config = useConfig();
+  if (!config.signupOpen) return (
+    <div className="public">
+      <PublicTop />
+      <div className="auth-wrap narrow">
+        <div className="auth-card">
+          <h1>Pedí tu acceso</h1>
+          <p>Por ahora damos de alta cada estudio nosotros: te creamos la cuenta con el plan que elijas y te pasamos el usuario para ingresar.</p>
+          <a className="btn primary block" href={contactHref(config.contact, `Quiero el plan ${initialPlan} de Folio`)}>Escribinos</a>
+          <p className="hint" style={{ marginTop: 16 }}>¿Ya tenés usuario? <a href="#/ingresar">Ingresá</a>.</p>
+        </div>
+      </div>
+    </div>
+  );
+  return <SignupForm initialPlan={initialPlan} onDone={onDone} />;
+}
+
+function SignupForm({ initialPlan, onDone }: { initialPlan: string; onDone: () => Promise<void> }) {
   const [plan, setPlan] = useState(defaultPlans.some(p => p.id === initialPlan) ? initialPlan : 'estudio');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);

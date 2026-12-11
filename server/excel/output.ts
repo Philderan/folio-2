@@ -3,7 +3,7 @@ import ExcelJS from 'exceljs';
 import type { TemplateStructure } from '../../shared/types.js';
 
 export type OutputRow = { date: string; description: string; amount: number; column: string | null; pending: boolean; note?: string };
-export type OutputSheet = { name: string; period: string; opening: number | null; closing: number | null; rows: OutputRow[] };
+export type OutputSheet = { name: string; period: string; account: string; opening: number | null; closing: number | null; rows: OutputRow[] };
 
 const MONTHS = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
 export const monthLabel = (period: string) => `${MONTHS[Number(period.slice(5, 7)) - 1]} ${period.slice(0, 4)}`;
@@ -27,6 +27,7 @@ export async function buildWorkbook(model: Buffer, s: TemplateStructure, sheets:
     ws.model = { ...model, name: ws.name, id: ws.id } as typeof ws.model;
     if (s.periodCell) ws.getCell(s.periodCell).value = monthLabel(spec.period);
     if (s.clientCell) ws.getCell(s.clientCell).value = clientName;
+    if (s.accountCell) ws.getCell(s.accountCell).value = spec.account;
     if (s.openingCell && spec.opening !== null) ws.getCell(s.openingCell).value = spec.opening;
     if (s.closingCell && spec.closing !== null) ws.getCell(s.closingCell).value = spec.closing;
     let r = styleRow;

@@ -5,6 +5,9 @@ import { api } from './api';
 import type { Me } from '../shared/types';
 import { Landing, Login, Signup } from './Public';
 import { Workspace } from './Workspace';
+import { AdminPanel } from './Admin';
+import { AccountPage, ForcedPasswordChange } from './Account';
+import { Brand } from './ui';
 
 export type Route = { path: string; params: URLSearchParams };
 const parse = (): Route => {
@@ -19,7 +22,9 @@ function App() {
   const [me, setMe] = useState<Me | null | undefined>(undefined);
   const refreshMe = useCallback(async () => {
     const data = await api<Me | { user: null }>('/api/me');
-    setMe(data.user ? (data as Me) : null);
+    const next = data.user ? (data as Me) : null;
+    setMe(next);
+    return next;
   }, []);
   useEffect(() => { void refreshMe().catch(() => setMe(null)); }, [refreshMe]);
   useEffect(() => {
@@ -31,12 +36,27 @@ function App() {
   }, []);
 
   if (me === undefined) return null;
+  // Un administrador va a su panel, salvo que haya entrado a un estudio.
+  const home = (m: Me) => (m.user.admin && !m.acting ? '/admin' : '/app');
   const inApp = route.path.startsWith('/app');
-  if (me && !inApp && route.path !== '/') { go('/app'); return null; }
-  if (!me && inApp) { go('/ingresar'); return null; }
-  if (me && inApp) return <Workspace me={me} route={route} refreshMe={refreshMe} />;
-  if (route.path === '/ingresar') return <Login onDone={async () => { await refreshMe(); go('/app'); }} />;
-  if (route.path === '/registro') return <Signup initialPlan={route.params.get('plan') || 'estudio'} onDone={async () => { await refreshMe(); go('/app'); }} />;
+  const inAdmin = route.path.startsWith('/admin');
+  if (me?.user.mustChange) return <ForcedPasswordChange me={me} onDone={async () => { const m = await refreshMe(); if (m) go(home(m)); }} />;
+  if (!me && (inApp || inAdmin)) { go('/ingresar'); return null; }
+  if (me && inAdmin) {
+    if (!me.user.admin) { go('/app'); return null; }
+    if (route.path === '/admin/cuenta') return (
+      <div className="public admin">
+        <header className="public-top"><Brand big onClick={() => go('/admin')} /><nav><button className="btn ghost" onClick={() => go('/admin')}>Volver al panel</button></nav></header>
+        <AccountPage me={me} />
+      </div>
+    );
+    return <AdminPanel me={me} refreshMe={refreshMe} />;
+  }
+  if (me && !inApp && route.path !== '/') { go(home(me)); return null; }
+  if (me && inApp) return <Workspace me={me} route={route} refreshMe={async () => { await refreshMe(); }} />;
+  const afterLogin = async () => { const m = await refreshMe(); if (m && !m.user.mustChange) go(home(m)); };
+  if (route.path === '/ingresar') return <Login onDone={afterLogin} />;
+  if (route.path === '/registro') return <Signup initialPlan={route.params.get('plan') || 'estudio'} onDone={afterLogin} />;
   return <Landing loggedIn={!!me} />;
 }
 

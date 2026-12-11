@@ -21,7 +21,7 @@ async function call<T>(name: string, instructions: string, input: unknown, schem
       reasoning: { effort: process.env.OPENAI_REASONING || 'low' },
       max_output_tokens: maxOutput,
     }),
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(Number(process.env.OPENAI_TIMEOUT_MS) || 45_000),
   });
   if (!response.ok) throw new Error(`OpenAI respondió HTTP ${response.status}: ${(await response.text()).slice(0, 300)}`);
   const body = await response.json() as { status: string; usage?: { input_tokens: number; output_tokens: number }; output?: { content?: { type: string; text?: string }[] }[] };
@@ -34,7 +34,7 @@ export const openaiEngine: AIEngine = {
   mode: 'openai',
   get model() { return ai.model; },
   header: input => call('statement_header',
-    'Sos un analista contable argentino. Recibís el texto del encabezado de un resumen bancario digital. Identificá el banco emisor (nombre corto, por ejemplo "Banco Galicia"), el titular de la cuenta (razón social o nombre, sin el CUIT), su CUIT con guiones si figura (no el del banco) y las cuentas con su número exactamente como aparece en el texto y su moneda (ARS o USD).',
+    'Sos un analista contable argentino. Recibís el texto del encabezado de un resumen bancario digital; " | " separa bloques que están en columnas distintas del mismo renglón (por ejemplo, el titular a la izquierda y la sucursal a la derecha). Identificá el banco emisor (nombre corto, por ejemplo "Banco Galicia"), el titular de la cuenta (razón social o nombre, sin el CUIT), su CUIT con guiones si figura (no el del banco) y las cuentas con su número exactamente como aparece en el texto y su moneda (ARS o USD).',
     input,
     object({ bankName: { type: 'string' }, holderName: { type: 'string' }, holderCuit: nullableString, accounts: { type: 'array', items: object({ number: { type: 'string' }, currency: { type: 'string', enum: ['ARS', 'USD'] } }) } }),
     1500),

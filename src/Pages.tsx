@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { Landmark, FileSpreadsheet, BookOpen, Plus } from 'lucide-react';
-import { api } from './api';
+import { api, contactHref, useConfig } from './api';
 import { usd } from './ui';
 import { go } from './main';
 import type { ClientView, Me, Plan, UsageView } from '../shared/types';
@@ -44,6 +44,8 @@ const opLabel: Record<string, string> = {
 export function PlanPage({ me, refreshMe }: { me: Me; refreshMe: () => Promise<void> }) {
   const [usage, setUsage] = useState<UsageView | null>(null);
   const [busy, setBusy] = useState(false);
+  const config = useConfig();
+  const canChange = me.user.role === 'owner' && (config.signupOpen || me.user.admin);
   useEffect(() => { void api<UsageView>('/api/usage').then(setUsage); }, [me.studio.plan.id]);
   const change = async (plan: Plan) => {
     if (!confirm(`¿Cambiar al plan ${plan.name} (US$ ${plan.priceUsd}/mes)?`)) return;
@@ -88,7 +90,8 @@ export function PlanPage({ me, refreshMe }: { me: Me; refreshMe: () => Promise<v
           <div className="price">US$ {p.priceUsd}<small> / mes</small></div>
           <PlanFeatures plan={p} />
           {p.id === plan.id ? <button className="btn block" disabled>Plan actual</button>
-            : <button className="btn block primary" disabled={busy || me.user.role !== 'owner'} onClick={() => void change(p)}>Cambiar a {p.name}</button>}
+            : canChange ? <button className="btn block primary" disabled={busy} onClick={() => void change(p)}>Cambiar a {p.name}</button>
+              : <a className="btn block" href={contactHref(config.contact, `Quiero pasar al plan ${p.name} de Folio`)}>Pedir el cambio</a>}
         </div>
       ))}</div>
     </div></div>
@@ -98,6 +101,7 @@ export function PlanPage({ me, refreshMe }: { me: Me; refreshMe: () => Promise<v
 export function TeamPage({ me }: { me: Me }) {
   const [team, setTeam] = useState<{ id: string; name: string; email: string; role: string }[]>([]);
   const [error, setError] = useState('');
+  const [created, setCreated] = useState<{ email: string; password: string } | null>(null);
   const load = async () => setTeam(await api('/api/team'));
   useEffect(() => { void load(); }, []);
   const add = async (e: FormEvent<HTMLFormElement>) => {
@@ -105,7 +109,10 @@ export function TeamPage({ me }: { me: Me }) {
     const form = e.currentTarget;
     const f = new FormData(form);
     setError('');
-    try { await api('/api/team', { body: Object.fromEntries(f) }); form.reset(); await load(); } catch (err) { setError((err as Error).message); }
+    try {
+      const out = await api<{ credentials: { email: string; password: string } }>('/api/team', { body: Object.fromEntries(f) });
+      form.reset(); setCreated(out.credentials); await load();
+    } catch (err) { setError((err as Error).message); }
   };
   const limit = me.studio.plan.users;
   return (
@@ -124,10 +131,16 @@ export function TeamPage({ me }: { me: Me }) {
           <div className="inline-form">
             <div className="field"><label htmlFor="tname">Nombre</label><input className="input" id="tname" name="name" required /></div>
             <div className="field"><label htmlFor="temail">Correo</label><input className="input" id="temail" name="email" type="email" required /></div>
-            <div className="field"><label htmlFor="tpass">Contraseña inicial</label><input className="input" id="tpass" name="password" type="password" minLength={8} required /></div>
             <button className="btn primary">Agregar</button>
           </div>
-          <p className="hint" style={{ marginBottom: 0 }}>Pasale la contraseña por el canal que usen; puede ingresar enseguida.</p>
+          {created && (
+            <div className="credentials" role="status">
+              <strong>Pasale estos datos a {created.email}</strong>
+              <dl><dt>Usuario</dt><dd>{created.email}</dd><dt>Contraseña temporal</dt><dd className="mono">{created.password}</dd></dl>
+              <p className="hint" style={{ margin: 0 }}>Se muestra una sola vez. Al ingresar, Folio le pide que elija su propia contraseña.</p>
+            </div>
+          )}
+          {!created && <p className="hint" style={{ marginBottom: 0 }}>Folio genera una contraseña temporal; al primer ingreso le pide que elija la suya.</p>}
         </form>
       )}
     </div></div>

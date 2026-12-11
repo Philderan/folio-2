@@ -6,6 +6,9 @@ import path from 'node:path';
 process.env.FOLIO_DB = ':memory:';
 process.env.FOLIO_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'folio2-test-'));
 process.env.FOLIO_AI = 'local';
+// Las pruebas de flujo crean estudios por la web; la de administración la cierra.
+process.env.FOLIO_SIGNUP ??= 'open';
+process.env.FOLIO_ENV_FILE = path.join(process.env.FOLIO_DATA_DIR, 'sin-env');
 
 export async function startServer() {
   const { createApp } = await import('../server/app.js');

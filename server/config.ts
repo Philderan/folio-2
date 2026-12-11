@@ -1,3 +1,4 @@
+import './env.js';
 import path from 'node:path';
 import fs from 'node:fs';
 
@@ -17,3 +18,8 @@ export const ai = {
 export const aiMode = (): 'openai' | 'local' => (ai.key && !ai.forceLocal ? 'openai' : 'local');
 export const costOf = (input: number, output: number) =>
   (input * ai.inputPerMillion + output * ai.outputPerMillion) / 1_000_000;
+
+/** Alta libre de estudios desde la web. Mientras no haya cobro integrado, queda cerrada: los estudios los crea el administrador. */
+export const signupOpen = process.env.FOLIO_SIGNUP === 'open';
+/** Contacto que se muestra para pedir acceso (correo o enlace de WhatsApp). */
+export const contact = process.env.FOLIO_CONTACT || '';
