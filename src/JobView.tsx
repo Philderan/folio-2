@@ -7,6 +7,7 @@ import { api } from './api';
 import { BrandIcon, Markdown, money, monthName, shortDate, usd } from './ui';
 import { go } from './main';
 import type { GroupView, JobView, Me, MovementView, QuestionView, TemplateColumn } from '../shared/types';
+import { destText, makeDest } from '../shared/dest';
 
 const ACCEPT = '.pdf,.xlsx,application/pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 const statusChip: Record<string, string> = { empty: 'Esperando archivos', needs_template: 'Falta el Excel modelo', questions: 'Con dudas', ready: 'Lista para descargar' };
@@ -193,14 +194,25 @@ function TemplateNeeded({ group, job, onPick, onUseTemplate }: { group: GroupVie
   );
 }
 
+/** Opciones de destino: columna y, si el estudio carga por categoría, la categoría ("PAGOS — Pagos a Proveedores"). */
+function destOptions(cols: TemplateColumn[]) {
+  return cols.flatMap(c => {
+    const concepts = (c.concepts || []).filter((x, i) => i < 3 || x.count >= 3).slice(0, 6);
+    return concepts.length ? concepts.map(x => ({ key: c.col + x.text, value: makeDest(c.label, x.text), text: destText(makeDest(c.label, x.text)) }))
+      : [{ key: c.col, value: c.label, text: c.label }];
+  });
+}
+
 function ColumnSelect({ group, value, onChange, side, className }: { group: GroupView; value: string; onChange: (v: string) => void; side: 'debit' | 'credit'; className?: string }) {
   const cols = group.template?.structure.columns || [];
-  const same = cols.filter(c => c.side === side), other = cols.filter(c => c.side !== side);
+  const same = destOptions(cols.filter(c => c.side === side)), other = destOptions(cols.filter(c => c.side !== side));
+  const known = value === '' || [...same, ...other].some(o => o.value === value);
   return (
     <select value={value} onChange={e => onChange(e.target.value)} className={className} aria-label="Columna del Excel">
       <option value="">Elegí la columna…</option>
-      <optgroup label={side === 'debit' ? 'Sale dinero' : 'Entra dinero'}>{same.map(c => <option key={c.col} value={c.label}>{c.label}</option>)}</optgroup>
-      {other.length > 0 && <optgroup label="Otras columnas">{other.map(c => <option key={c.col} value={c.label}>{c.label}</option>)}</optgroup>}
+      {!known && <option value={value}>{destText(value)}</option>}
+      <optgroup label={side === 'debit' ? 'Sale dinero' : 'Entra dinero'}>{same.map(o => <option key={o.key} value={o.value}>{o.text}</option>)}</optgroup>
+      {other.length > 0 && <optgroup label="Otras columnas">{other.map(o => <option key={o.key} value={o.value}>{o.text}</option>)}</optgroup>}
     </select>
   );
 }
@@ -246,12 +258,13 @@ function QuestionRow({ q, group, value, onChange }: { q: QuestionView; group: Gr
     <div className={'q' + (q.hard ? ' hard' : '')}>
       <div className="q-text">
         <div className="concept">{q.text}</div>
+        {q.samples && q.samples.length > 0 && <div className="q-samples" title={q.samples.join('\n')}>{q.samples.slice(0, 4).join(' · ')}{q.samples.length > 4 ? ' · …' : ''}</div>}
         <div className="q-meta">
           <span className={'side-tag ' + q.side}>{q.side === 'debit' ? 'Sale' : 'Entra'}</span>
           <span>{q.count} {q.count === 1 ? 'movimiento' : 'movimientos'} · $ {money(q.total)}</span>
           <span>{q.examples.map(e => shortDate(e.date)).join(', ')}</span>
           {s && <span className={'why' + (s.source === 'ia' ? ' ia' : '')} title={s.reason}><Sparkles size={12} /> {sourceLabel[s.source]}{s.reason && s.source !== 'tipo' ? `: ${s.reason}` : ''}</span>}
-          {q.hard && s && value !== s.column && <button className="link-btn" onClick={() => onChange(s.column)}>¿Es {s.column}?</button>}
+          {q.hard && s && value !== s.column && <button className="link-btn" onClick={() => onChange(s.column)}>¿Es {destText(s.column)}?</button>}
           {q.hard && !s && <span className="warn"><TriangleAlert size={12} style={{ verticalAlign: -2 }} /> Necesito que me digas</span>}
         </div>
       </div>

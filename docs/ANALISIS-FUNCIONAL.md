@@ -50,16 +50,38 @@ La pantalla principal es un chat, como cualquier asistente de IA: una conversaci
 5. Con el Excel del año pasado Folio:
    - reconoce a qué moneda corresponde cada Excel por los números de cuenta escritos en sus hojas (y si no, por "USD"/"Pesos" en el nombre o los títulos);
    - entiende la estructura (hoja, fila de títulos, columna de fecha y de concepto, celdas de período, saldos, cliente y número de cuenta), con IA y, si falla, con heurística local;
+   - si los títulos ocupan **dos filas** (por ejemplo ACREDITACIONES combinado arriba y COBRO VTAS / DEP. EFVO / OTROS abajo), arma un título único por columna ("ACREDITACIONES · COBRO VTAS") y los datos empiezan debajo de la segunda fila;
+   - reconoce **cómo carga el estudio** (ver 2.2.b): copiando el texto del banco o escribiendo categorías propias y sumando por día;
+   - copia los formatos del encabezado: número de cuenta como lo escriben ("CC - Cta Nro 334100000123456"), nombre corto del cliente ("FICTICIA" para "FICTICIA DEMO SRL") y nombre de las hojas ("06 45-6": mes y final de la cuenta; "Enero"; "JUNIO 2025"…);
    - deduce si cada columna es entrada o salida de dinero con los saldos de cada hoja (saldo inicial + entradas − salidas = saldo final), sin depender del título;
-   - **aprende** cada concepto del año pasado → columna (mayoría ≥ 75 %), para el cliente;
+   - **aprende** cada concepto del año pasado → columna (mayoría ≥ 75 %), para el cliente (solo si la planilla copia el texto del banco);
    - lo genérico (IVA, Ley 25.413, SIRCREB, comisiones, FCI…) lo aprende también **para el estudio**;
-   - guarda el Excel como **modelo** (formato, fórmulas y estilos; sin datos).
-6. **Preguntas**: solo los conceptos que no pudo resolver. Cada pregunta muestra el texto del banco, si entra o sale dinero, cantidad, total, fecha y un combo con **los nombres reales de las columnas del Excel**, agrupados en "Sale dinero" / "Entra dinero".
-   - Si hay sugerencia confiable (regla del estudio, tipo genérico, parecido a otra regla del cliente, IA), viene preseleccionada → "Confirmar todo".
-   - Las transferencias (caso difícil) **no** se preseleccionan: se muestra "¿Es Cobros?" para elegir en un clic.
-   - En vez de elegir, se puede explicar en el chat: *"las transferencias de Rivera son cobros"*. Folio interpreta y marca las preguntas afectadas.
-7. **Descarga**: tarjeta con el Excel ("Cliente - Banco - Pesos - 2026.xlsx"), una hoja por cuenta y mes, copiada del modelo, con período, saldos y movimientos en sus columnas. Se puede descargar con pendientes: salen en rojo con una nota.
-8. "Ver movimientos" muestra la tabla y permite corregir la columna de cualquier movimiento; la corrección se vuelve regla.
+   - guarda el Excel como **modelo** (formato, combinaciones, fórmulas de totales y estilos). Vacía toda la zona de movimientos, incluidas notas y fórmulas sueltas de ese mes (columnas P/Q), borra los tildes "ok" de revisión y los resultados guardados de las fórmulas para que Excel recalcule al abrir.
+6. **Lo inequívoco se aplica solo**: impuestos (Ley 25.413 débitos y créditos, SIRCREB, percepciones), IVA, comisiones y gastos, AFIP, FCI, sueldos, extracciones y depósitos en efectivo, cuando la planilla tiene una sola columna (o una categoría claramente dominante) para ese tipo.
+   - **IVA 21 % / 10,5 %**: el banco imprime igual las dos tasas ("DEBITO FISCAL IVA BASICO"). Folio divide el IVA por el gasto anterior del mismo día: ≈ 0,105 va a la columna de IVA reducido y ≈ 0,21 a la general.
+   - **Cuentas propias**: si el texto trae el CUIT del titular (y no dice "DIST"/distinto titular), es una transferencia entre sus cuentas.
+7. **Preguntas**: solo lo que no pudo resolver, **agrupado por tipo**. Por ejemplo, una sola pregunta "Transferencias y acreditaciones de terceros · 33 conceptos distintos" con algunos textos de ejemplo, en vez de 33 preguntas. Si en un tipo hay un único texto, se pregunta ese texto. El combo muestra **los nombres reales de las columnas del Excel** y, si el estudio carga por categoría, la categoría: "PAGOS — Pagos a Proveedores".
+   - La respuesta a una pregunta agrupada queda como **regla del cliente para ese tipo**: el mes que viene las transferencias nuevas de terceros ya van ahí sin preguntar.
+   - Excepciones: "Ver movimientos" permite cambiar un movimiento suelto, o por chat: *"el cheque canje interno va a retiros"* responde solo ese texto. La regla por texto gana sobre la regla por tipo.
+   - Si hay sugerencia confiable viene preseleccionada → "Confirmar todo". Las transferencias (caso difícil) **no** se preseleccionan: se muestra "¿Es COBRO VTAS — Cobros por Ventas?" para elegir en un clic.
+8. **Descarga**: tarjeta con el Excel ("Cliente - Banco - Pesos - 2026.xlsx"), una hoja por cuenta y mes (también para una cuenta sin movimientos, con sus saldos), copiada del modelo, con período, cliente, cuenta, saldos y movimientos en sus columnas. Se puede descargar con pendientes: salen en rojo con una nota.
+9. "Ver movimientos" muestra la tabla y permite corregir la columna de cualquier movimiento; la corrección se vuelve regla.
+
+### 2.2.b Dos maneras de cargar la planilla
+
+| | Texto del banco | Por categoría |
+|---|---|---|
+| Columna de concepto | el texto del resumen ("TRANSF RECIBIDA DE LOPEZ…") | una categoría del estudio ("Cobros por Ventas", "Gastos Bancarios", "Ley 25413", "Transf. Mismo Tit. - MACRO") |
+| Filas | una por movimiento | una por **día y categoría**; si hay varios importes en la misma columna se escribe la suma como fórmula (`=200000+50000`) |
+| Cómo lo detecta Folio | textos con números de CUIT, sucursal, N/D… | categorías que se repiten, en minúscula, y sumas `=a+b` en los importes |
+| Destino que elige la empleada | columna | columna + categoría |
+
+En la planilla por categoría:
+
+- Folio guarda, por columna, las categorías que usó el estudio el año anterior (las variantes de mayúsculas se unifican) y las ofrece como destino.
+- Nunca compensa entradas con salidas: una transferencia recibida y la comisión que el banco cobra por ella van a sus columnas por separado.
+- Cada fila agrupada lleva una nota con los movimientos del banco que la componen, para poder rastrearla.
+- Los movimientos sin confirmar quedan en filas propias, en rojo, con el texto del banco.
 
 ### 2.3 Resto del año del cliente A
 
@@ -83,12 +105,13 @@ La pantalla principal es un chat, como cualquier asistente de IA: una conversaci
 
 ## 3. Memoria (de dónde salen las respuestas)
 
-Orden de búsqueda para cada concepto (clave normalizada + entra/sale):
+Orden de búsqueda para cada concepto (clave normalizada + entra/sale). Un **destino** es la columna o, en planillas por categoría, la columna y la categoría (se guarda como `COLUMNA » Categoría`).
 
 | Nivel | Qué guarda | Alcance |
 |---|---|---|
 | Respuesta en la carga | lo que se contestó en esa conversación | la carga |
-| Cliente | concepto → columna (incluye transferencias por contraparte) | cliente del estudio |
+| Cliente | concepto → destino (incluye transferencias por contraparte) | cliente del estudio |
+| Cliente, por tipo | tipo → destino ("transferencias recibidas de terceros → COBRO VTAS — Cobros por Ventas"), de las preguntas agrupadas | cliente del estudio |
 | Estudio | conceptos genéricos → columna, y tipo neutro → columna | estudio |
 | Banco (compartido) | cómo se lee el PDF del banco; qué *significa* un concepto (p. ej. "IMP LEY 25413 S/CRED" = impuesto a los créditos) | todos los estudios |
 | IA | sugerencia para lo que no está en ningún nivel (cacheada en la carga) | la carga |
@@ -152,13 +175,38 @@ Volver a subir el mismo período de la misma cuenta no consume cuota. Al superar
 - **C.** ¿Los conceptos sin respuesta pueden ir a una columna "Otros", o siempre deben quedar marcados en rojo como hoy?
 - **D.** ¿El empleado puede cambiar la columna de una regla del estudio, o solo el dueño?
 - **E.** Precios y cuotas: definidos sin hablar con clientes; revisar con los primeros estudios.
+- **F.** Planilla por categoría: ¿agrupar por día y categoría es lo que quiere el estudio también cuando Folio genera el Excel? (así cargaron 2025 y así salía Folio v1 para lo genérico; falta confirmarlo para cobros y pagos).
+- **G.** Pagos a la municipalidad: en 2025 aparecen una vez como categoría propia de tasa municipal en PAGOS; hoy Folio los pregunta junto con los pagos a terceros.
+- **H.** Transferencias entre cuentas propias desde otro banco contra las del mismo banco ("Transf. Mismo Tit. - <banco>"): Folio sugiere la más usada y pregunta; no siempre puede saber el banco de origen desde el texto.
 
 ## 9. Límites conocidos de esta versión
 
-- Probado con PDF y Excel **ficticios** generados por las pruebas. Falta probar con resúmenes reales de varios bancos (Macro, Galicia, Santander, Nación, Provincia, BBVA…) y con el Excel real del estudio.
+- Probado con PDF y Excel **ficticios** generados por las pruebas y, en privado y sin IA paga, con un caso real de Macro (ver 10). Falta probar con resúmenes reales de otros bancos (Galicia, Santander, Nación, Provincia, BBVA…).
 - Falta prueba real con la clave de OpenAI (solo se probó el motor local, sin costo).
 - El Excel de salida copia formato, estilos y fórmulas de la hoja modelo con ExcelJS; hay que verificar en Excel real formatos condicionales, validaciones y otros detalles.
 - No se puede todavía volver a subir un Excel corregido a mano para que Folio aprenda de él.
 - Folio ignora lo que haya debajo de la fila 5.000 de cada hoja del Excel (celdas sueltas o formato hasta la última fila, como en la planilla real de Macro). Con eso, una planilla de 36 hojas se procesa en segundos; antes dejaba al servidor sin memoria.
-- Los nombres de las hojas de salida son "Julio 2026" (o "Julio 2026 3-999999/9" si hay varias cuentas), no los del modelo ("07 1"). A confirmar si importa.
+- Las hojas de salida siguen el nombre del modelo cuando lo reconoce ("06 45-6", "06", "Julio", "JULIO 2026"); si no, "Julio 2026" (o "Julio 2026 <cuenta>" si hay varias cuentas).
+- Para que Excel muestre los totales del encabezado, el archivo pide recalcular al abrir: en visores que no recalculan (vista previa del celular) esas celdas pueden verse vacías.
 - Sin cobro integrado, sin recuperación de contraseña, sin auditoría.
+
+## 10. Prueba con un caso real (privada)
+
+Archivos del estudio (no entran al repositorio ni a OpenAI; se procesaron con el motor local): resumen Macro de junio 2026 con 3 cuentas (2 en pesos, 1 en dólares sin movimientos), planillas 2025 en pesos (24 hojas) y en dólares, y la planilla de julio que generó Folio v1 con los comentarios de la contadora en la columna Q.
+
+Qué enseñaron los comentarios (y quedó como comportamiento):
+
+- Cobros de terceros (TRANSF, TEF DATANET, CCERR, N/C ACREDITACION VIUMI, números de operación, ACREDITACION CHEQUE REMESAS) → COBRO VTAS, categoría "Cobros por Ventas".
+- Pagos (cheques de cámara y canje, tarjeta VISA, seguros, telefonía, "DIST T", pago de servicios, operaciones de cambio gravadas por Ley 25.413) → PAGOS, "Pagos a Proveedores". "GRAV.L25413" describe la operación, no el impuesto.
+- IVA del 10,5 % de intereses → IVA REDUC; nunca compensar una transferencia con su comisión; transferencia desde otra cuenta del titular → OTROS con "Transf. Mismo Tit. - …".
+
+Resultado, contra una referencia escrita a mano desde esos comentarios (no desde el código):
+
+| | Antes | Ahora |
+|---|---|---|
+| Preguntas | 63 | 6 agrupadas (87 movimientos) |
+| Movimientos clasificados sin preguntar | 0 de 150 | 63 de 150 |
+| Coincidencia con la referencia, aceptando las sugerencias | — | 149 de 149 (columna y categoría); 1 sin referencia (pago municipal) |
+| Saldo final calculado | — | coincide con el saldo inicial de julio en la planilla de la contadora |
+
+Sin confirmar: que el Excel agrupado se vea bien en Excel de escritorio (se revisó con ExcelJS, no con Excel), y que la contadora prefiera las filas agrupadas también para cobros y pagos.

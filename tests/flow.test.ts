@@ -58,7 +58,8 @@ test('caso completo: estudio nuevo, primer mes, dudas, Excel, resto del año y s
   assert.equal(res.status, 200);
   const wb = new ExcelJS.Workbook();
   await wb.xlsx.load(await res.arrayBuffer());
-  assert.deepEqual(wb.worksheets.map(w => w.name), ['Julio 2026']);
+  // Las hojas del modelo se llaman "Enero", "Febrero"…: la salida sigue esa costumbre.
+  assert.deepEqual(wb.worksheets.map(w => w.name), ['Julio']);
   const ws = wb.worksheets[0];
   assert.equal(ws.getCell('G1').value, 'JULIO 2026');
   assert.equal(ws.getCell('L21').value, 1_000_000);
@@ -90,8 +91,8 @@ test('caso completo: estudio nuevo, primer mes, dudas, Excel, resto del año y s
   const res2 = await api.req<Response>('GET', `/api/jobs/${year.id}/groups/${year.groups[0].id}/download`, undefined, true);
   const wb2 = new ExcelJS.Workbook();
   await wb2.xlsx.load(await res2.arrayBuffer());
-  assert.deepEqual(wb2.worksheets.map(w => w.name), ['Agosto 2026', 'Septiembre 2026', 'Octubre 2026', 'Noviembre 2026']);
-  assert.equal(wb2.getWorksheet('Septiembre 2026')!.getCell('L21').value, wb2.getWorksheet('Agosto 2026')!.getCell('L22').value);
+  assert.deepEqual(wb2.worksheets.map(w => w.name), ['Agosto', 'Septiembre', 'Octubre', 'Noviembre']);
+  assert.equal(wb2.getWorksheet('Septiembre')!.getCell('L21').value, wb2.getWorksheet('Agosto')!.getCell('L22').value);
 
   // 7. Un PDF de otro cliente dentro de la misma carga se rechaza con un mensaje claro.
   const other = litoralPdf(2026, 7, 500_000, pampaMovements(7));
@@ -106,7 +107,7 @@ test('caso completo: estudio nuevo, primer mes, dudas, Excel, resto del año y s
   assert.equal(second.studioTemplates.length, 1);
   second = await api.req('POST', `/api/jobs/${second.id}/groups/${second.groups[0].id}/template`, { templateId: second.studioTemplates[0].id });
   const left = second.questions.map(q => q.text);
-  assert.ok(left.every(t => /TRANSF|HABERES|VEP/.test(t)), 'solo quedan conceptos propios del cliente: ' + left.join(', '));
+  assert.ok(left.every(t => /TRANSF|HABERES|VEP|^Transferencias/.test(t)), 'solo quedan conceptos propios del cliente: ' + left.join(', '));
   assert.ok(second.questions.find(q => /25413/.test(q.text)) === undefined, 'impuestos ya aprendidos a nivel estudio');
 
   // 9. Consumo y cupo del plan.

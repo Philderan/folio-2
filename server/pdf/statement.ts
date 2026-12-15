@@ -59,7 +59,7 @@ function accountIn(line: Line, hints: ReadingHints): string | null {
   return null;
 }
 
-type Columns = { debit: number; credit: number; balance: number | null };
+type Columns = { debit: number; credit: number; balance: number | null; reference: number | null };
 function columnsIn(line: Line): Columns | null {
   const find = (re: RegExp) => line.tokens.find(t => re.test(plain(t.text)));
   const center = (t: Token) => t.x + t.w / 2;
@@ -68,7 +68,9 @@ function columnsIn(line: Line): Columns | null {
   const credit = find(/^(CREDITOS?|HABER|INGRESOS?|DEPOSITOS?)$/);
   if (!date || !debit || !credit) return null;
   const balance = find(/^SALDOS?$/);
-  return { debit: center(debit), credit: center(credit), balance: balance ? center(balance) : null };
+  // Columna de referencia o comprobante: no es parte del concepto.
+  const reference = find(/^(REFERENCIA|REF\.?|COMPROBANTE|COMPROB\.?|NRO\.?\s*COMP\.?|DOCUMENTO)$/);
+  return { debit: center(debit), credit: center(credit), balance: balance ? center(balance) : null, reference: reference && reference.x < Math.min(debit.x, credit.x) ? reference.x : null };
 }
 
 const OPENING = /SALDO\s+(ANTERIOR|INICIAL|ULTIMO\s+EXTRACTO|AL\s+INICIO|DEL\s+PERIODO\s+ANTERIOR)/;
@@ -139,7 +141,8 @@ export function parseStatement(lines: Line[], hints: ReadingHints = {}): ParsedS
     const first = line.tokens[0];
     const date = first ? toIso(first.text, year, periodEndMonth) : null;
     if (date && amounts.length) {
-      const descTokens = line.tokens.slice(1).filter(t => !amounts.some(a => a.t === t) && t.x < amounts[0].t.x);
+      const descEnd = columns?.reference != null ? columns.reference - 2 : Infinity;
+      const descTokens = line.tokens.slice(1).filter(t => !amounts.some(a => a.t === t) && t.x < amounts[0].t.x && t.x < descEnd);
       const description = descTokens.map(t => t.text).join(' ').trim();
       if (/^SALDO\b/.test(plain(description))) {
         const account = ensure();

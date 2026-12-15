@@ -13,7 +13,8 @@ export type Plan = {
   highlight?: boolean;
 };
 
-export type TemplateColumn = { col: string; label: string; side: Side };
+/** concepts: categorías que el estudio escribe en la columna de concepto para esta columna (planillas por categoría). */
+export type TemplateColumn = { col: string; label: string; side: Side; concepts?: { text: string; count: number }[] };
 export type TemplateStructure = {
   sheet: string;
   headerRow: number;
@@ -26,6 +27,16 @@ export type TemplateStructure = {
   periodCell?: string | null;
   clientCell?: string | null;
   accountCell?: string | null;
+  /** Segunda fila de títulos (por ejemplo ACREDITACIONES arriba y COBRO VTAS abajo). */
+  subHeaderRow?: number | null;
+  /** 'category': el estudio escribe una categoría propia en el concepto y agrupa por día; 'bank': copia el texto del banco. */
+  conceptMode?: 'category' | 'bank';
+  /** Texto de la celda de cuenta con {n} en lugar del número, por ejemplo "CC - Cta Nro {n}". */
+  accountFormat?: string | null;
+  /** Cómo nombra el estudio al cliente en el encabezado (por ejemplo "FICTICIA" para "FICTICIA DEMO SRL"). */
+  clientText?: string | null;
+  /** Nombre de hoja del estudio: {MM} mes, {YYYY} año, {MES} mes en letras, {CTA:4} últimos caracteres de la cuenta. */
+  sheetName?: string | null;
 };
 
 export type SuggestionSource = 'cliente' | 'estudio' | 'tipo' | 'parecido' | 'ia';
@@ -43,6 +54,8 @@ export type QuestionView = {
   suggestion: Suggestion | null;
   hard: boolean;
   answer: string | null;
+  /** Pregunta por tipo (por ejemplo, todas las transferencias de terceros): textos de ejemplo del banco. */
+  samples?: string[];
 };
 
 export type StatementView = {

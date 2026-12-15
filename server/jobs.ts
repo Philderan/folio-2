@@ -6,18 +6,20 @@ import { dataDir, aiMode, ai, retentionHours } from './config.js';
 import { HttpError } from './errors.js';
 import { readPdf } from './pdf/reader.js';
 import ExcelJS from 'exceljs';
-import { analyzeTemplate, inferSides, learnFromWorkbook, loadWorkbook, makeModel, findIdentityCells, accountsInWorkbook, headerWords } from './excel/template.js';
-import { buildWorkbook, monthLabel, type OutputSheet } from './excel/output.js';
+import { analyzeTemplate, inferSides, learnFromWorkbook, learnLayout, loadWorkbook, makeModel, findIdentityCells, accountsInWorkbook, headerWords, sheetNamePattern } from './excel/template.js';
+import { buildWorkbook, monthLabel, sheetNameFor, type OutputSheet } from './excel/output.js';
 import { useAI, jobCost, type AIContext } from './ai/index.js';
-import { learnAnswer, learnEntries, rulesFor, suggestLocally } from './rules.js';
-import { conceptKey, typeById } from '../shared/concepts.js';
+import { learnAnswer, learnEntries, learnTypeAnswer, rulesFor, suggestLocally, typeRuleKey } from './rules.js';
+import { conceptKey, guessType, typeById, type ConceptType } from '../shared/concepts.js';
+import { destLabel, destText, makeDest, validDest } from '../shared/dest.js';
 import { planById } from '../shared/plans.js';
 import type { SessionUser } from './auth.js';
 import type {
-  Currency, GroupView, JobListItem, JobStatus, JobView, MessageView, MovementView, QuestionView, Side, Suggestion, TemplateStructure,
+  Currency, GroupView, JobListItem, JobStatus, JobView, MessageView, MovementView, QuestionView, Side, Suggestion, TemplateColumn, TemplateStructure,
 } from '../shared/types.js';
 
-type Movement = { id: string; date: string; description: string; debit: number; credit: number; key: string; side: Side };
+/** rate: para líneas de IVA, proporción sobre el gasto anterior del mismo día (0,105 o 0,21). */
+type Movement = { id: string; date: string; description: string; debit: number; credit: number; key: string; side: Side; rate?: number | null };
 type Statement = {
   id: string; fileName: string; bankKey: string; bankName: string; accountId: string; accountNumber: string; currency: Currency;
   periodFrom: string; periodTo: string; opening: number | null; closing: number | null; difference: number | null; movements: Movement[]; count: number;
@@ -44,7 +46,37 @@ const qid = (groupId: string, key: string, side: Side) => `${groupId}|${key}|${s
 function load(user: SessionUser, jobId: string): { row: JobRow; data: JobData } {
   const row = one<JobRow>('SELECT * FROM jobs WHERE id = ? AND studio_id = ?', jobId, user.studio_id);
   if (!row) throw new HttpError(404, 'No encontré esa carga.');
-  return { row, data: JSON.parse(row.data) as JobData };
+  const data = JSON.parse(row.data) as JobData;
+  for (const st of data.statements) if (st.movements.some(m => m.rate === undefined)) setIvaRates(st.movements);
+  return { row, data };
+}
+
+const IVA_LINE = /\bIVA\b/;
+const NOT_FEE = /\bIVA\b|PERCEP|RETENC|25\.?413|SIRCREB|IIBB|BRUTOS/;
+/** El banco imprime igual el IVA al 21 % y al 10,5 %: la proporción con el gasto anterior del mismo día dice cuál es. */
+function setIvaRates(movements: Movement[]) {
+  movements.forEach((m, i) => {
+    m.rate = null;
+    const text = m.description.toUpperCase();
+    if (!m.debit || !IVA_LINE.test(text) || /PERCEP|RETENC/.test(text)) return;
+    for (let j = i - 1; j >= 0 && movements[j].date === m.date; j--) {
+      const prev = movements[j];
+      if (!prev.debit || NOT_FEE.test(prev.description.toUpperCase())) continue;
+      m.rate = Math.round(m.debit / prev.debit * 10000) / 10000;
+      return;
+    }
+  });
+}
+/** Si el destino es una columna de IVA y la planilla separa tasas, elige la columna según la proporción. */
+function ivaColumn(dest: string, rate: number | null | undefined, columns: TemplateColumn[]): string {
+  if (!rate) return dest;
+  const label = destLabel(dest);
+  const isIva = (l: string) => /\bIVA\b/i.test(l) && !/PERC/i.test(l);
+  if (!isIva(label)) return dest;
+  const reduced = columns.find(c => isIva(c.label) && /REDUC|10[,.]?5/i.test(c.label));
+  const general = columns.find(c => isIva(c.label) && /GRAL|GENERAL|\b21\b|BASIC/i.test(c.label));
+  const target = rate > 0.095 && rate < 0.115 ? reduced : rate > 0.19 && rate < 0.23 ? general : undefined;
+  return target && target.label !== label ? dest.replace(label, target.label) : dest;
 }
 function save(row: JobRow, data: JobData) {
   const status = computeStatus(row, data);
@@ -166,6 +198,7 @@ async function addPdf(user: SessionUser, row: JobRow, data: JobData, file: Uploa
       const side: Side = m.debit > 0 ? 'debit' : 'credit';
       return { id: id(), date: m.date, description: m.description, debit: m.debit, credit: m.credit, key: conceptKey(m.description), side };
     });
+    setIvaRates(movements);
     data.statements.push({
       id: id(), fileName: file.originalname, bankKey: read.bankKey, bankName: read.bankName, accountId: acc.id, accountNumber: account.number,
       currency: account.currency, periodFrom, periodTo, opening: account.opening, closing: account.closing, difference: account.difference, movements, count: movements.length,
@@ -226,7 +259,9 @@ async function addExcel(user: SessionUser, row: JobRow, data: JobData, name: str
   const clientName = one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id)?.name || '';
   const allAccounts = data.statements.map(st => st.accountNumber);
   Object.assign(structure, findIdentityCells(wb, structure, clientName, allAccounts));
+  structure.sheetName = sheetNamePattern(wb, allAccounts);
   inferSides(wb, structure);
+  learnLayout(wb, structure);
   const learned = learnFromWorkbook(wb, structure);
   const learnedRules = learnEntries(user.studio_id, row.client_id!, learned);
   const model = await makeModel(await loadWorkbook(buffer), structure);
@@ -240,11 +275,15 @@ async function addExcel(user: SessionUser, row: JobRow, data: JobData, name: str
   group.learnedRules = learnedRules;
   const debit = structure.columns.filter(c => c.side === 'debit').map(c => c.label);
   const credit = structure.columns.filter(c => c.side === 'credit').map(c => c.label);
+  const categories = structure.columns.flatMap(c => (c.concepts || []).filter(x => x.count >= 3).slice(0, 2).map(x => x.text)).filter((t, i, l) => l.indexOf(t) === i);
+  const rows = structure.subHeaderRow ? `filas ${structure.headerRow} y ${structure.subHeaderRow}` : `fila ${structure.headerRow}`;
   message(row.id, 'folio', [
-    `Tomé **${name}** como modelo para ${group.bankName} (${group.currency === 'USD' ? 'dólares' : 'pesos'}), hoja "${structure.sheet}": títulos en la fila ${structure.headerRow}, concepto en ${structure.descCol} y fecha en ${structure.dateCol}.`,
+    `Tomé **${name}** como modelo para ${group.bankName} (${group.currency === 'USD' ? 'dólares' : 'pesos'}), hoja "${structure.sheet}": títulos en ${rows}, concepto en ${structure.descCol} y fecha en ${structure.dateCol}.`,
     `- **Salidas de dinero:** ${debit.join(', ') || '—'}`,
     `- **Entradas de dinero:** ${credit.join(', ') || '—'}`,
-    learned.length ? `Del año anterior aprendí **${learnedRules} conceptos** de este cliente. Si alguna columna está del lado equivocado, tocala en la tarjeta de abajo.` : 'El Excel no tenía movimientos cargados: voy a preguntarte más la primera vez.',
+    structure.conceptMode === 'category'
+      ? `Ustedes cargan **por categoría** y agrupan por día: en el concepto escribo sus categorías (${categories.slice(0, 6).join(', ')}${categories.length > 6 ? '…' : ''}) y sumo los importes del mismo día. En cada fila dejo una nota con los movimientos del banco. Si alguna columna está del lado equivocado, tocala en la tarjeta de abajo.`
+      : learned.length ? `Del año anterior aprendí **${learnedRules} conceptos** de este cliente. Si alguna columna está del lado equivocado, tocala en la tarjeta de abajo.` : 'El Excel no tenía movimientos cargados: voy a preguntarte más la primera vez.',
   ].join('\n'));
 }
 
@@ -289,23 +328,58 @@ function templateOf(templateId: string) {
 }
 const statementsOf = (data: JobData, g: Group) => data.statements.filter(s => s.bankKey === g.bankKey && s.currency === g.currency);
 
-type Classified = { column: string | null; source: MovementView['source']; suggestion: Suggestion | null; hard: boolean };
+type Classified = { column: string | null; source: MovementView['source']; suggestion: Suggestion | null; hard: boolean; type: ConceptType };
+type Ctx = { columns: TemplateColumn[]; labels: Set<string>; rules: ReturnType<typeof rulesFor>; studioId: string; ownCuit: string | null };
 
-function classifyMovement(data: JobData, g: Group, m: Movement, labels: Set<string>, rules: ReturnType<typeof rulesFor>, studioId: string): Classified {
-  const k = qid(g.id, m.key, m.side);
-  const answer = data.answers[k];
-  if (answer && labels.has(answer)) return { column: answer, source: 'respuesta', suggestion: null, hard: false };
+function contextFor(studioId: string, clientId: string, structure: TemplateStructure | null | undefined, rules?: ReturnType<typeof rulesFor>): Ctx {
+  const client = one<{ cuit: string | null }>('SELECT cuit FROM clients WHERE id = ?', clientId);
+  const columns = structure?.columns || [];
+  return { columns, labels: new Set(columns.map(c => c.label)), rules: rules || rulesFor(studioId, clientId), studioId, ownCuit: client?.cuit || null };
+}
+
+/** Tipo neutro del movimiento: el que dijo la IA o, sin IA, las palabras clave (con el CUIT del titular). */
+function typeOf(data: JobData, g: Group, m: Movement, ownCuit: string | null): ConceptType {
+  const cached = data.ai[qid(g.id, m.key, m.side)];
+  return (cached && typeById(cached.type)) || guessType(m.description, m.side, ownCuit);
+}
+
+/** Completa el concepto del estudio cuando el destino es solo una columna de una planilla por categoría. */
+function withConcept(columns: TemplateColumn[], dest: string, type: ConceptType): string {
+  if (dest.includes(' » ')) return dest;
+  const column = columns.find(c => c.label === dest);
+  if (!column?.concepts?.length) return dest;
+  const strip = (t: string) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase();
+  return makeDest(dest, (column.concepts.find(x => type.columns.test(strip(x.text))) || column.concepts[0]).text);
+}
+
+/**
+ * Orden de la memoria: respuesta de esta carga → regla del cliente para ese texto → regla del cliente para el tipo
+ * (por ejemplo "transferencias recibidas") → regla del estudio → sugerencias. Un tipo de destino inequívoco (impuestos,
+ * gastos, IVA) con una sola columna posible en la planilla se aplica solo; el resto queda como duda.
+ */
+function classifyMovement(data: JobData, g: Group, m: Movement, c: Ctx): Classified {
+  const type = typeOf(data, g, m, c.ownCuit);
+  const done = (column: string, source: MovementView['source']): Classified => ({ column: ivaColumn(column, m.rate, c.columns), source, suggestion: null, hard: false, type });
+  const answer = data.answers[qid(g.id, m.key, m.side)];
+  if (validDest(c.labels, answer)) return done(answer, 'respuesta');
   const ruleKey = `${m.key}|${m.side}`;
-  const clientRule = rules.client.get(ruleKey);
-  if (clientRule && labels.has(clientRule.column_label)) return { column: clientRule.column_label, source: 'cliente', suggestion: null, hard: false };
-  const studioRule = rules.studio.get(ruleKey);
-  if (studioRule && labels.has(studioRule.column_label)) return { column: studioRule.column_label, source: 'estudio', suggestion: null, hard: false };
-  let suggestion = suggestLocally(studioId, g.bankKey, m.key, m.description, m.side, labels, rules.client);
-  const cached = data.ai[k];
-  if (!suggestion && cached?.column && labels.has(cached.column)) suggestion = { column: cached.column, source: 'ia', confidence: cached.confidence, reason: cached.reason };
-  const type = cached ? typeById(cached.type) : undefined;
-  const hard = (type ? !type.generic : /TRANSF|TRF|DEBIN/.test(m.key)) || !suggestion || suggestion.confidence < 0.5;
-  return { column: null, source: 'pendiente', suggestion, hard };
+  const clientRule = c.rules.client.get(ruleKey);
+  if (validDest(c.labels, clientRule?.column_label)) return done(clientRule!.column_label, 'cliente');
+  const typeAnswer = data.answers[qid(g.id, typeRuleKey(type.id), m.side)];
+  if (validDest(c.labels, typeAnswer)) return done(typeAnswer, 'respuesta');
+  const typeRule = c.rules.client.get(`${typeRuleKey(type.id)}|${m.side}`);
+  if (validDest(c.labels, typeRule?.column_label)) return done(typeRule!.column_label, 'cliente');
+  const studioRule = c.rules.studio.get(ruleKey);
+  if (validDest(c.labels, studioRule?.column_label)) return done(studioRule!.column_label, 'estudio');
+  let suggestion = suggestLocally(c.studioId, g.bankKey, m.key, m.description, m.side, c.labels, c.rules.client);
+  const cached = data.ai[qid(g.id, m.key, m.side)];
+  if ((!suggestion || suggestion.confidence < (cached?.confidence ?? 0)) && validDest(c.labels, cached?.column)) {
+    suggestion = { column: cached.column!, source: 'ia', confidence: cached.confidence, reason: cached.reason };
+  }
+  if (suggestion) suggestion = { ...suggestion, column: ivaColumn(withConcept(c.columns, suggestion.column, type), m.rate, c.columns) };
+  if (suggestion && type.auto && suggestion.confidence >= 0.85) return { column: suggestion.column, source: suggestion.source, suggestion: null, hard: false, type };
+  const hard = !type.generic || !suggestion || suggestion.confidence < 0.5;
+  return { column: null, source: 'pendiente', suggestion, hard, type };
 }
 
 async function classify(user: SessionUser, row: JobRow, data: JobData, ctx: AIContext) {
@@ -315,15 +389,16 @@ async function classify(user: SessionUser, row: JobRow, data: JobData, ctx: AICo
     if (!g.templateId) continue;
     const template = templateOf(g.templateId);
     if (!template) continue;
-    const labels = new Set(template.structure.columns.map(c => c.label));
+    const c = contextFor(user.studio_id, row.client_id, template.structure, rules);
     const ask = new Map<string, Movement>();
     for (const s of statementsOf(data, g)) for (const m of s.movements) {
-      const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
       const k = qid(g.id, m.key, m.side);
-      if (c.source === 'pendiente' && !c.suggestion && !data.ai[k]) ask.set(k, m);
+      if (data.ai[k]) continue;
+      const result = classifyMovement(data, g, m, c);
+      if (result.source === 'pendiente' && !result.suggestion) ask.set(k, m);
     }
     if (!ask.size) continue;
-    const examples = [...rules.client.values(), ...rules.studio.values()].filter(r => labels.has(r.column_label) && r.example)
+    const examples = [...rules.client.values(), ...rules.studio.values()].filter(r => !r.concept_key.startsWith('@') && validDest(c.labels, r.column_label) && r.example)
       .slice(0, 50).map(r => ({ text: r.example, side: r.side, column: r.column_label }));
     const entries = [...ask.entries()];
     const counts = new Map<string, number>();
@@ -337,37 +412,77 @@ async function classify(user: SessionUser, row: JobRow, data: JobData, ctx: AICo
         columns: template.structure.columns,
         concepts: batch.map(([k, m], n) => ({ id: String(n), text: m.description, side: m.side, count: counts.get(k) || 1, example: `${m.date} $ ${fmtMoney(m.debit || m.credit)}` })),
         examples,
+        ownCuit: c.ownCuit,
       }));
       for (const item of result.items) {
         const entry = batch[Number(item.id)];
         if (!entry) continue;
-        data.ai[entry[0]] = { column: item.column && labels.has(item.column) ? item.column : null, type: item.type, confidence: Math.max(0, Math.min(1, item.confidence)), reason: item.reason };
+        const type = typeById(item.type) || guessType(entry[1].description, entry[1].side, c.ownCuit);
+        const column = validDest(c.labels, item.column) ? withConcept(c.columns, item.column, type) : null;
+        data.ai[entry[0]] = { column, type: type.id, confidence: Math.max(0, Math.min(1, item.confidence)), reason: item.reason };
       }
     }));
   }
 }
 
+/**
+ * Dudas: los movimientos pendientes del mismo tipo (por ejemplo, transferencias de terceros) se preguntan juntos
+ * y la respuesta queda como regla del cliente para ese tipo. Las excepciones se corrigen en "Ver movimientos".
+ */
 function questionsOf(user: SessionUser, row: JobRow, data: JobData): QuestionView[] {
   if (!row.client_id) return [];
   const rules = rulesFor(user.studio_id, row.client_id);
-  const map = new Map<string, QuestionView>();
+  const out: QuestionView[] = [];
   for (const g of data.groups) {
     if (!g.templateId) continue;
     const template = templateOf(g.templateId);
     if (!template) continue;
-    const labels = new Set(template.structure.columns.map(c => c.label));
+    const c = contextFor(user.studio_id, row.client_id, template.structure, rules);
+    const pending: { m: Movement; r: Classified }[] = [];
     for (const s of statementsOf(data, g)) for (const m of s.movements) {
-      const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
-      if (c.source !== 'pendiente') continue;
-      const k = qid(g.id, m.key, m.side);
-      const q = map.get(k) || { id: k, key: m.key, side: m.side, groupId: g.id, text: m.description, count: 0, total: 0, examples: [], suggestion: c.suggestion, hard: c.hard, answer: null };
-      q.count++;
-      q.total = Math.round((q.total + m.debit + m.credit) * 100) / 100;
-      if (q.examples.length < 3) q.examples.push({ date: m.date, amount: m.debit || m.credit });
-      map.set(k, q);
+      const r = classifyMovement(data, g, m, c);
+      if (r.source === 'pendiente') pending.push({ m, r });
+    }
+    const byType = new Map<string, { m: Movement; r: Classified }[]>();
+    for (const p of pending) byType.set(`${p.r.type.id}|${p.m.side}`, [...(byType.get(`${p.r.type.id}|${p.m.side}`) || []), p]);
+    for (const list of byType.values()) {
+      const keys = [...new Set(list.map(p => p.m.key))];
+      const bulk = keys.length >= 2;
+      const map = new Map<string, QuestionView>();
+      for (const { m, r } of list) {
+        const key = bulk ? typeRuleKey(r.type.id) : m.key;
+        const k = qid(g.id, key, m.side);
+        const q = map.get(k) || { id: k, key, side: m.side, groupId: g.id, text: bulk ? questionText(r.type, m.side, keys.length) : m.description,
+          count: 0, total: 0, examples: [], suggestion: null, hard: false, answer: null, samples: bulk ? [] : undefined };
+        q.count++;
+        q.total = Math.round((q.total + m.debit + m.credit) * 100) / 100;
+        if (q.examples.length < 3) q.examples.push({ date: m.date, amount: m.debit || m.credit });
+        if (q.samples && q.samples.length < 8 && !q.samples.includes(m.description)) q.samples.push(m.description);
+        q.hard ||= r.hard;
+        map.set(k, q);
+      }
+      for (const q of map.values()) {
+        // La sugerencia más repetida entre sus movimientos.
+        const votes = new Map<string, { s: Suggestion; n: number }>();
+        for (const { r, m } of list) if (r.suggestion && (!bulk ? m.key === q.key : true)) {
+          const v = votes.get(r.suggestion.column) || { s: r.suggestion, n: 0 };
+          v.n++;
+          votes.set(r.suggestion.column, v);
+        }
+        q.suggestion = [...votes.values()].sort((a, b) => b.n - a.n)[0]?.s || null;
+        out.push(q);
+      }
     }
   }
-  return [...map.values()].sort((a, b) => Number(a.hard) - Number(b.hard) || b.total - a.total);
+  return out.sort((a, b) => Number(a.hard) - Number(b.hard) || b.total - a.total);
+}
+
+function questionText(type: ConceptType, side: Side, kinds: number) {
+  const label = type.id === 'transferencia_recibida' ? 'Transferencias y acreditaciones de terceros'
+    : type.id === 'transferencia_enviada' ? 'Transferencias, débitos y pagos a terceros'
+    : type.id === 'transferencia_propia' ? `Transferencias entre cuentas propias (${side === 'credit' ? 'entradas' : 'salidas'})`
+    : type.label;
+  return `${label} · ${kinds} conceptos distintos`;
 }
 
 function computeStatus(row: JobRow, data: JobData): JobStatus {
@@ -412,7 +527,17 @@ function applyAnswers(user: SessionUser, row: JobRow, data: JobData, answers: { 
     const [groupId, key, side] = a.questionId.split('|') as [string, string, Side];
     const g = data.groups.find(x => x.id === groupId);
     const template = g?.templateId ? templateOf(g.templateId) : null;
-    if (!g || !template || !template.structure.columns.some(c => c.label === a.column)) continue;
+    if (!g || !template || !validDest(new Set(template.structure.columns.map(c => c.label)), a.column)) continue;
+    if (key.startsWith('@tipo:')) {
+      const typeId = key.slice('@tipo:'.length);
+      if (!typeById(typeId)) continue;
+      const c = contextFor(user.studio_id, row.client_id!, template.structure);
+      const sample = statementsOf(data, g).flatMap(s => s.movements).find(m => m.side === side && typeOf(data, g, m, c.ownCuit).id === typeId);
+      data.answers[a.questionId] = a.column;
+      learnTypeAnswer(user.studio_id, row.client_id!, typeId, side, a.column, sample?.description || typeById(typeId)!.label);
+      applied++;
+      continue;
+    }
     const sample = statementsOf(data, g).flatMap(s => s.movements).find(m => m.key === key && m.side === side);
     if (!sample) continue;
     data.answers[a.questionId] = a.column;
@@ -437,9 +562,14 @@ export async function chat(user: SessionUser, jobId: string, text: string): Prom
   const columns = data.groups.filter(g => g.templateId).flatMap(g => templateOf(g.templateId!)!.structure.columns)
     .filter((c, i, list) => list.findIndex(x => x.label === c.label) === i);
   const client = one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id!)!;
-  const short = questions.map((q, i) => ({ id: String(i), text: q.text, side: q.side, suggestion: q.suggestion?.column || null }));
+  // Las dudas agrupadas también se ofrecen texto por texto: "lo de VISA va a pagos" responde solo ese concepto.
+  const targets = questions.flatMap(q => [
+    { id: q.id, text: q.text, side: q.side, suggestion: q.suggestion?.column || null },
+    ...(q.samples || []).map(sample => ({ id: qid(q.groupId, conceptKey(sample), q.side), text: sample, side: q.side, suggestion: q.suggestion?.column || null })),
+  ]);
+  const short = targets.map((q, i) => ({ id: String(i), text: q.text, side: q.side, suggestion: q.suggestion }));
   const result = await useAI(ctx, 'chat de revisión', engine => engine.chat({ message: content, clientName: client.name, columns, questions: short }));
-  const answers = result.assignments.flatMap(a => a.questionIds.map(i => ({ questionId: questions[Number(i)]?.id, column: a.column }))).filter(a => a.questionId);
+  const answers = result.assignments.flatMap(a => a.questionIds.map(i => ({ questionId: targets[Number(i)]?.id, column: a.column }))).filter(a => a.questionId);
   const applied = applyAnswers(user, row, data, answers);
   message(jobId, 'folio', result.reply + (applied && !result.reply.includes('✓') ? ` ✓ (${applied} ${applied === 1 ? 'concepto' : 'conceptos'})` : ''));
   for (const note of new Set(ctx.notes)) message(jobId, 'folio', note);
@@ -457,11 +587,11 @@ export function view(user: SessionUser, jobId: string): JobView {
   const groups: GroupView[] = data.groups.map(g => {
     const template = g.templateId ? templateOf(g.templateId) : null;
     const sts = statementsOf(data, g);
-    const labels = new Set(template?.structure.columns.map(c => c.label) || []);
+    const c = template && client && rules ? contextFor(user.studio_id, client.id, template.structure, rules) : null;
     let classified = 0, total = 0;
     for (const s of sts) for (const m of s.movements) {
       total++;
-      if (template && rules && classifyMovement(data, g, m, labels, rules, user.studio_id).column) classified++;
+      if (c && classifyMovement(data, g, m, c).column) classified++;
     }
     const months = [...new Set(sts.flatMap(s => s.movements.map(m => m.date.slice(0, 7))))].sort();
     return {
@@ -502,10 +632,9 @@ export function movements(user: SessionUser, jobId: string, groupId: string): Mo
   const g = data.groups.find(x => x.id === groupId);
   if (!g || !row.client_id) throw new HttpError(404, 'No encontré esa salida.');
   const template = g.templateId ? templateOf(g.templateId) : null;
-  const labels = new Set(template?.structure.columns.map(c => c.label) || []);
-  const rules = rulesFor(user.studio_id, row.client_id);
+  const ctx = contextFor(user.studio_id, row.client_id, template?.structure);
   return statementsOf(data, g).flatMap(s => s.movements.map(m => {
-    const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
+    const c = classifyMovement(data, g, m, ctx);
     return { date: m.date, description: m.description, debit: m.debit, credit: m.credit, account: s.accountNumber, column: c.column ?? c.suggestion?.column ?? null, source: c.source, questionId: qid(g.id, m.key, m.side) };
   })).sort((a, b) => a.account.localeCompare(b.account) || a.date.localeCompare(b.date));
 }
@@ -517,8 +646,8 @@ export async function download(user: SessionUser, jobId: string, groupId: string
   if (!g?.templateId || !row.client_id) throw new HttpError(400, 'Falta el Excel modelo de esta salida.');
   const template = templateOf(g.templateId)!;
   const client = one<{ name: string }>('SELECT name FROM clients WHERE id = ?', row.client_id)!;
-  const labels = new Set(template.structure.columns.map(c => c.label));
-  const rules = rulesFor(user.studio_id, row.client_id);
+  const ctx = contextFor(user.studio_id, row.client_id, template.structure);
+  const pattern = template.structure.sheetName;
   const sheets: OutputSheet[] = [];
   const byAccount = new Map<string, Statement[]>();
   for (const s of statementsOf(data, g)) byAccount.set(s.accountNumber, [...(byAccount.get(s.accountNumber) || []), s]);
@@ -528,25 +657,29 @@ export async function download(user: SessionUser, jobId: string, groupId: string
     for (const s of list) {
       let running = s.opening;
       const months = [...new Set(s.movements.map(m => m.date.slice(0, 7)))].sort();
+      // Una cuenta sin movimientos igual lleva su hoja con los saldos del período.
+      if (!months.length && s.periodTo) months.push(s.periodTo.slice(0, 7));
       for (const period of months) {
         const rows = s.movements.filter(m => m.date.startsWith(period));
         const opening = running;
         const closing = opening === null ? null : Math.round(rows.reduce((t, m) => t + m.credit - m.debit, opening) * 100) / 100;
         running = closing;
         const label = monthLabel(period);
+        const fallback = (multi ? `${label} ${account}` : label).replace(/^(\w)(\w*)/, (_m, a: string, b: string) => a + b.toLowerCase());
         sheets.push({
-          name: (multi ? `${label} ${account}` : label).replace(/^(\w)(\w*)/, (_m, a: string, b: string) => a + b.toLowerCase()),
-          period, account, opening, closing,
+          name: pattern ? sheetNameFor(pattern, period, account) : fallback,
+          period, account, opening, closing: rows.length ? closing : (s.closing ?? closing),
           rows: rows.map(m => {
-            const c = classifyMovement(data, g, m, labels, rules, user.studio_id);
+            const c = classifyMovement(data, g, m, ctx);
             const column = c.column ?? c.suggestion?.column ?? null;
             return { date: m.date, description: m.description, amount: m.debit || m.credit, column, pending: !c.column,
-              note: c.column ? undefined : `Sin confirmar en Folio${c.suggestion ? `: sugerido ${c.suggestion.column}` : ''}.` };
+              note: c.column ? undefined : `Sin confirmar en Folio${c.suggestion ? `: sugerido ${destText(c.suggestion.column)}` : ''}.` };
           }),
         });
       }
     }
   }
+  if (pattern) sheets.sort((a, b) => a.period.localeCompare(b.period) || a.name.localeCompare(b.name));
   const model = fs.readFileSync(template.file);
   const buffer = await buildWorkbook(model, template.structure, sheets, client.name);
   run('UPDATE jobs SET downloaded = ? WHERE id = ?', now(), jobId);

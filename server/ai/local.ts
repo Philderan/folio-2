@@ -2,7 +2,8 @@
 // mensual del estudio o si la IA no responde. Estima los tokens que habría usado la IA real
 // para que el panel de consumo sirva para presupuestar.
 import type { AIEngine, ChatInput, ClassifyInput, HeaderInput, TemplateInput, Usage } from './types.js';
-import { guessType, conceptKey, similarity } from '../../shared/concepts.js';
+import { guessType, conceptKey, similarity, type ConceptType } from '../../shared/concepts.js';
+import { destText, makeDest } from '../../shared/dest.js';
 import type { Side, TemplateColumn, TemplateStructure } from '../../shared/types.js';
 import { currencyOf, findCuits } from '../pdf/statement.js';
 
@@ -12,14 +13,37 @@ const estimate = (input: unknown, output: unknown): Usage => ({
   output: Math.ceil(JSON.stringify(output).length / 3.5) + 150,
 });
 
-export function pickColumn(columns: TemplateColumn[], typeId: string, side: Side, pattern: RegExp): { column: string | null; confidence: number } {
+/**
+ * Destino para un tipo de concepto: primero la columna cuyo título lo nombra; si la planilla es por categoría,
+ * también las categorías que el estudio escribió el año pasado en cada columna. Confianza alta solo si no hay dudas.
+ */
+export function pickColumn(columns: TemplateColumn[], type: ConceptType, side: Side): { column: string | null; confidence: number } {
   const sameSide = columns.filter(c => c.side === side);
-  const hit = sameSide.find(c => pattern.test(strip(c.label)));
-  if (hit && typeId !== 'otros') return { column: hit.label, confidence: typeId.startsWith('transferencia') ? 0.45 : 0.7 };
+  const conceptIn = (c: TemplateColumn) => {
+    const list = c.concepts || [];
+    return (list.find(x => type.columns.test(strip(x.text))) || list[0])?.text || null;
+  };
+  const dest = (c: TemplateColumn) => makeDest(c.label, conceptIn(c));
+  if (type.id !== 'otros') {
+    const base = type.generic ? 0.7 : 0.45;
+    for (const re of [type.prefer, type.columns]) {
+      if (!re) continue;
+      const hits = sameSide.filter(c => re.test(strip(c.label)));
+      if (hits.length) return { column: dest(hits[0]), confidence: hits.length === 1 && type.generic ? 0.9 : base };
+    }
+    // Planilla por categoría: la columna donde el estudio más usó una categoría que corresponde al tipo.
+    const used = sameSide.flatMap(c => (c.concepts || []).filter(x => type.columns.test(strip(x.text))).map(x => ({ c, x })))
+      .sort((a, b) => b.x.count - a.x.count);
+    if (used.length) {
+      const [best, second] = used;
+      const clear = !second || best.x.count >= 4 * second.x.count;
+      return { column: makeDest(best.c.label, best.x.text), confidence: clear && type.generic ? 0.85 : base };
+    }
+  }
   const fallback = sameSide.find(c => /OTROS|VARIOS/.test(strip(c.label)))
     || sameSide.find(c => (side === 'credit' ? /COBRO|VENTA/ : /PAGO/).test(strip(c.label)))
     || sameSide[0];
-  return { column: fallback?.label ?? null, confidence: 0.25 };
+  return { column: fallback ? dest(fallback) : null, confidence: 0.25 };
 }
 
 export function guessSide(label: string): Side {
@@ -140,15 +164,15 @@ export const localEngine: AIEngine = {
     }
     throw new Error('No encontré en el Excel una fila de títulos con "Fecha" y "Concepto". Revisá que sea la planilla de conciliación.');
   },
-  async classify({ columns, concepts, examples }: ClassifyInput) {
+  async classify({ columns, concepts, examples, ownCuit }: ClassifyInput) {
     const items = concepts.map(c => {
       const key = conceptKey(c.text);
       const near = examples.filter(e => e.side === c.side).map(e => ({ e, s: similarity(key, conceptKey(e.text)) })).sort((a, b) => b.s - a.s)[0];
-      const type = guessType(c.text, c.side);
+      const type = guessType(c.text, c.side, ownCuit);
       if (near && near.s >= 0.5 && !type.id.startsWith('transferencia')) {
         return { id: c.id, column: near.e.column, type: type.id, confidence: 0.6, reason: `Parecido a "${near.e.text}"` };
       }
-      const pick = pickColumn(columns, type.id, c.side, type.columns);
+      const pick = pickColumn(columns, type, c.side);
       return { id: c.id, column: pick.column, type: type.id, confidence: pick.confidence, reason: type.label };
     });
     const result = { items };
@@ -156,20 +180,30 @@ export const localEngine: AIEngine = {
   },
   async chat({ message, columns, questions }: ChatInput) {
     const text = strip(message);
-    const column = [...columns].sort((a, b) => b.label.length - a.label.length).find(c => text.includes(strip(c.label)));
+    // Se reconoce la columna por su título completo, por su parte de abajo ("PAGOS") o por una categoría del estudio.
+    const names = columns.flatMap(c => [
+      { c, name: c.label, concept: null as string | null },
+      ...(c.label.includes(' · ') ? [{ c, name: c.label.slice(c.label.lastIndexOf(' · ') + 3), concept: null }] : []),
+      ...(c.concepts || []).map(x => ({ c, name: x.text, concept: x.text })),
+    ]).sort((a, b) => b.name.length - a.name.length);
+    const hit = names.find(n => strip(n.name).length > 2 && text.includes(strip(n.name)));
+    const column = hit ? { ...hit.c, label: makeDest(hit.c.label, hit.concept || (hit.c.concepts?.[0]?.text ?? null)) } : undefined;
     const stop = new Set(['LAS', 'LOS', 'DE', 'DEL', 'LA', 'EL', 'SON', 'VAN', 'VA', 'ES', 'EN', 'A', 'AL', 'COMO', 'PARA', 'TODAS', 'TODOS', 'QUE', 'Y', 'O', 'UN', 'UNA', 'CON', 'POR']);
-    const colWords = new Set(column ? strip(column.label).split(/\W+/) : []);
+    const colWords = new Set(hit ? strip(hit.name + ' ' + hit.c.label).split(/\W+/) : []);
     const words = text.split(/[^A-Z0-9]+/).filter(w => w.length > 2 && !stop.has(w) && !colWords.has(w));
     const singular = (w: string) => w.replace(/(ES|S)$/, '');
-    const hits = questions.filter(q => {
+    // Se queda con las dudas que comparten más palabras con el mensaje ("cheque canje interno" no toma todos los cheques).
+    const scored = questions.map(q => {
       const qWords = strip(q.text).split(/[^A-Z0-9]+/).map(singular);
-      return words.some(w => qWords.includes(singular(w)) || qWords.some(x => x.length > 3 && singular(w).startsWith(x.slice(0, 5))));
+      return { q, score: words.filter(w => qWords.includes(singular(w)) || qWords.some(x => x.length > 3 && singular(w).startsWith(x.slice(0, 5)))).length };
     });
+    const best = Math.max(0, ...scored.map(x => x.score));
+    const hits = best ? scored.filter(x => x.score === best).map(x => x.q) : [];
     let result;
     if (column && hits.length) {
-      result = { reply: `Listo: ${hits.length === 1 ? 'el concepto' : `los ${hits.length} conceptos`} ${hits.map(h => `"${h.text}"`).join(', ')} ${hits.length === 1 ? 'va' : 'van'} a ${column.label}.`, assignments: [{ questionIds: hits.map(h => h.id), column: column.label }] };
+      result = { reply: `Listo: ${hits.length === 1 ? 'el concepto' : `los ${hits.length} conceptos`} ${hits.map(h => `"${h.text}"`).join(', ')} ${hits.length === 1 ? 'va' : 'van'} a ${destText(column.label)}.`, assignments: [{ questionIds: hits.map(h => h.id), column: column.label }] };
     } else if (column) {
-      result = { reply: `Entendí la columna ${column.label}, pero no encontré a qué concepto pendiente te referís. Probá con una palabra del concepto, por ejemplo: "las transferencias de López van a ${column.label}".`, assignments: [] };
+      result = { reply: `Entendí la columna ${destText(column.label)}, pero no encontré a qué concepto pendiente te referís. Probá con una palabra del concepto, por ejemplo: "las transferencias de López van a ${destText(column.label)}".`, assignments: [] };
     } else {
       result = { reply: `No encontré la columna. Las columnas de tu Excel son: ${columns.map(c => c.label).join(', ')}.`, assignments: [] };
     }

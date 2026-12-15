@@ -2,6 +2,7 @@
 import { all, now, one, run } from './db.js';
 import { conceptKey, guessType, similarity, typeById } from '../shared/concepts.js';
 import type { Side, Suggestion } from '../shared/types.js';
+import { validDest } from '../shared/dest.js';
 import type { LearnedEntry } from './excel/template.js';
 
 export type Rule = { client_id: string; concept_key: string; side: Side; column_label: string; source: string; example: string; hits: number };
@@ -62,23 +63,30 @@ export function learnAnswer(studioId: string, clientId: string, bankKey: string,
   }
 }
 
+/** Regla por tipo para un cliente: por ejemplo, "las transferencias de terceros que recibe van a Cobros por Ventas". */
+export const typeRuleKey = (typeId: string) => `@tipo:${typeId}`;
+export function learnTypeAnswer(studioId: string, clientId: string, typeId: string, side: Side, dest: string, example: string) {
+  saveRule(studioId, clientId, typeRuleKey(typeId), side, dest, 'usuario', example);
+  if (typeById(typeId)?.generic) bumpTypeMap(studioId, typeId, side, dest);
+}
+
 /** Sugerencia sin IA: tipo neutro del banco + cómo lo usa el estudio, o un concepto parecido del cliente. */
 export function suggestLocally(studioId: string, bankKey: string, key: string, text: string, side: Side, labels: Set<string>, clientRules: Map<string, Rule>): Suggestion | null {
   const shared = one<{ type: string }>('SELECT type FROM concept_types WHERE bank_key = ? AND concept_key = ?', bankKey, key);
   if (shared) {
     const map = all<{ column_label: string; count: number }>('SELECT column_label, count FROM type_map WHERE studio_id = ? AND type = ? AND side = ? ORDER BY count DESC', studioId, shared.type, side)
-      .find(m => labels.has(m.column_label));
+      .find(m => validDest(labels, m.column_label));
     if (map) return { column: map.column_label, source: 'tipo', confidence: 0.8, reason: `${typeById(shared.type)?.label || shared.type}: el estudio lo carga en ${map.column_label}` };
   }
   const guessed = guessType(text, side);
   if (guessed.generic) {
     const map = all<{ column_label: string; count: number }>('SELECT column_label, count FROM type_map WHERE studio_id = ? AND type = ? AND side = ? ORDER BY count DESC', studioId, guessed.id, side)
-      .find(m => labels.has(m.column_label));
+      .find(m => validDest(labels, m.column_label));
     if (map) return { column: map.column_label, source: 'tipo', confidence: 0.65, reason: `${guessed.label}: el estudio lo carga en ${map.column_label}` };
   }
   let best: { rule: Rule; score: number } | null = null;
   for (const rule of clientRules.values()) {
-    if (rule.side !== side || !labels.has(rule.column_label)) continue;
+    if (rule.side !== side || rule.concept_key.startsWith('@') || !validDest(labels, rule.column_label)) continue;
     const score = similarity(key, rule.concept_key);
     if (score >= 0.6 && (!best || score > best.score)) best = { rule, score };
   }

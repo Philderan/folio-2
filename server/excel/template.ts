@@ -106,12 +106,38 @@ export async function analyzeTemplate(wb: ExcelJS.Workbook, fileName: string, ct
     for (const s of sheets) { structure = analyzeGrid(s.name, s.grid); if (structure) break; }
   }
   if (!validStructure(structure, wb)) throw new HttpError(400, 'No encontré en el Excel una fila de títulos con "Fecha", "Concepto" y columnas de importes. ¿Es la planilla de conciliación del banco?');
-  // Los títulos siempre se toman del Excel real, no de lo que devolvió la IA.
-  const ws = wb.getWorksheet(structure.sheet)!;
   structure.columns = structure.columns
-    .map(c => ({ ...c, label: cellText(ws.getCell(c.col + structure!.headerRow).value).trim() || c.label }))
     .filter((c, i, list) => list.findIndex(x => x.col === c.col) === i && c.col !== structure!.dateCol && c.col !== structure!.descCol);
+  refineHeader(wb, structure);
   return structure;
+}
+
+const isAmountText = (t: string) => /^-?[\d.,]+$/.test(t) || /^\d{4}-\d{2}-\d{2}/.test(t);
+
+/**
+ * Títulos en dos filas (por ejemplo "ACREDITACIONES" combinado arriba y "COBRO VTAS" abajo): arma un título único
+ * por columna ("ACREDITACIONES · COBRO VTAS") y corre la primera fila de datos debajo de la segunda fila.
+ * Los títulos siempre se toman del Excel real, no de lo que devolvió la IA.
+ */
+export function refineHeader(wb: ExcelJS.Workbook, s: TemplateStructure) {
+  const ws = wb.getWorksheet(s.sheet)!;
+  const text = (r: number, col: string) => (r >= 1 ? cellText(ws.getCell(col + r).value).replace(/\s+/g, ' ').trim() : '');
+  const cols = s.columns.map(c => c.col);
+  const titled = (r: number) => cols.filter(c => { const t = text(r, c); return t && !isAmountText(t); }).length >= Math.max(2, Math.ceil(cols.length / 2));
+  const differs = (top: number, sub: number) => cols.some(c => text(sub, c) && text(top, c) && text(sub, c) !== text(top, c));
+  s.subHeaderRow = null;
+  if (titled(s.headerRow - 1) && titled(s.headerRow) && differs(s.headerRow - 1, s.headerRow)) { s.subHeaderRow = s.headerRow; s.headerRow -= 1; }
+  else if (titled(s.headerRow + 1) && differs(s.headerRow, s.headerRow + 1)) s.subHeaderRow = s.headerRow + 1;
+  const seen = new Set<string>();
+  s.columns = s.columns.map(c => {
+    const top = text(s.headerRow, c.col), sub = s.subHeaderRow ? text(s.subHeaderRow, c.col) : '';
+    let label = !sub || sub === top ? top : !top ? sub : `${top} · ${sub}`;
+    label ||= c.label;
+    if (seen.has(label)) label = `${label} (${c.col})`;
+    seen.add(label);
+    return { ...c, label };
+  });
+  s.firstDataRow = Math.max(s.firstDataRow, (s.subHeaderRow || s.headerRow) + 1);
 }
 
 /**
@@ -131,7 +157,7 @@ export function inferSides(wb: ExcelJS.Workbook, s: TemplateStructure): number {
     if (opening === null || closing === null) continue;
     const sums = s.columns.map(() => 0);
     for (let r = s.firstDataRow; r <= Math.min(ws.rowCount, ROW_LIMIT); r++) {
-      s.columns.forEach((c, i) => { const v = ws.getCell(c.col + r).value; if (typeof v === 'number') sums[i] += v; });
+      s.columns.forEach((c, i) => { sums[i] += numberIn(ws.getCell(c.col + r).value) || 0; });
     }
     if (sums.some(x => Math.abs(x) > 0.001)) sheets.push({ delta: closing - opening, sums });
   }
@@ -153,30 +179,80 @@ export function inferSides(wb: ExcelJS.Workbook, s: TemplateStructure): number {
   });
   return changed;
 }
-const numberIn = (v: ExcelJS.CellValue): number | null => {
+export const numberIn = (v: ExcelJS.CellValue): number | null => {
   if (typeof v === 'number') return v;
   if (v && typeof v === 'object' && 'result' in v && typeof v.result === 'number') return v.result;
   return null;
 };
 
-export type LearnedEntry = { key: string; text: string; side: Side; label: string; count: number };
-
-/** Lee todas las hojas con el mismo diseño y arma "concepto → columna" con lo que hizo el estudio. */
-export function learnFromWorkbook(wb: ExcelJS.Workbook, s: TemplateStructure): LearnedEntry[] {
+/** Hojas del Excel con el mismo diseño que la hoja modelo (los otros meses y cuentas). */
+function sameLayoutSheets(wb: ExcelJS.Workbook, s: TemplateStructure) {
   const model = wb.getWorksheet(s.sheet)!;
   const labels = s.columns.map(c => cellText(model.getCell(c.col + s.headerRow).value).trim());
+  return wb.worksheets.filter(ws => s.columns.filter((c, i) => cellText(ws.getCell(c.col + s.headerRow).value).trim() === labels[i]).length >= Math.max(1, s.columns.length * 0.7));
+}
+const normText = (t: string) => t.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+
+/**
+ * Cómo carga el estudio: si en la columna de concepto escribe categorías propias ("Cobros por Ventas",
+ * "Gastos Bancarios") y agrupa importes, o si copia el texto del banco. En el primer caso guarda,
+ * por columna, las categorías que usó el año pasado.
+ */
+export function learnLayout(wb: ExcelJS.Workbook, s: TemplateStructure) {
+  const texts: string[] = [];
+  let amounts = 0, sums = 0;
+  const vocab = new Map<string, Map<string, { text: string; count: number; forms: Map<string, number> }>>();
+  for (const ws of sameLayoutSheets(wb, s)) {
+    for (let r = s.firstDataRow; r <= Math.min(ws.rowCount, ROW_LIMIT); r++) {
+      const text = cellText(ws.getCell(s.descCol + r).value).replace(/\s+/g, ' ').trim();
+      if (!text) continue;
+      texts.push(text);
+      for (const c of s.columns) {
+        const v = ws.getCell(c.col + r).value;
+        const n = numberIn(v);
+        if (!n) continue;
+        amounts++;
+        if (v && typeof v === 'object' && 'formula' in v && /\d\s*\+\s*\d/.test(String(v.formula))) sums++;
+        const byCol = vocab.get(c.col) || new Map();
+        const k = normText(text);
+        const entry = byCol.get(k) || { text, count: 0, forms: new Map<string, number>() };
+        entry.count++;
+        entry.forms.set(text, (entry.forms.get(text) || 0) + 1);
+        byCol.set(k, entry);
+        vocab.set(c.col, byCol);
+      }
+    }
+  }
+  const distinct = new Set(texts.map(normText)).size;
+  const lower = texts.filter(t => /[a-z]/.test(t)).length;
+  const bankLike = texts.filter(t => /\d{6,}|\bN\/[DC]\b|SUC\.|CUIT|\bCBU\b/i.test(t)).length;
+  const category = texts.length > 0 && bankLike <= texts.length * 0.1
+    && ((lower >= texts.length * 0.5 && (distinct <= texts.length * 0.5 || texts.length <= 12)) || sums >= Math.max(2, amounts * 0.05));
+  s.conceptMode = category ? 'category' : 'bank';
+  for (const c of s.columns) {
+    if (!category) { delete c.concepts; continue; }
+    const list = [...(vocab.get(c.col)?.values() || [])].map(e => ({ text: [...e.forms].sort((a, b) => b[1] - a[1])[0][0], count: e.count }))
+      .sort((a, b) => b.count - a.count).slice(0, 8);
+    c.concepts = list;
+  }
+  return { rows: texts.length, category };
+}
+
+export type LearnedEntry = { key: string; text: string; side: Side; label: string; count: number };
+
+/** Lee todas las hojas con el mismo diseño y arma "concepto del banco → columna" con lo que hizo el estudio. */
+export function learnFromWorkbook(wb: ExcelJS.Workbook, s: TemplateStructure): LearnedEntry[] {
+  if (s.conceptMode === 'category') return []; // las categorías del estudio no son textos del banco
   const learned = new Map<string, LearnedEntry>();
-  for (const ws of wb.worksheets) {
-    const same = s.columns.filter((c, i) => cellText(ws.getCell(c.col + s.headerRow).value).trim() === labels[i]).length;
-    if (same < Math.max(1, s.columns.length * 0.7)) continue;
+  for (const ws of sameLayoutSheets(wb, s)) {
     for (let r = s.firstDataRow; r <= Math.min(ws.rowCount, ROW_LIMIT); r++) {
       const text = cellText(ws.getCell(s.descCol + r).value).trim();
       if (!text) continue;
       const key = conceptKey(text);
       if (!key) continue;
       for (const c of s.columns) {
-        const v = ws.getCell(c.col + r).value;
-        if (typeof v !== 'number' || v === 0) continue;
+        const v = numberIn(ws.getCell(c.col + r).value);
+        if (!v) continue;
         const id = `${key}|${c.side}|${c.label}`;
         const entry = learned.get(id) || { key, text, side: c.side, label: c.label, count: 0 };
         entry.count++;
@@ -191,13 +267,28 @@ export function learnFromWorkbook(wb: ExcelJS.Workbook, s: TemplateStructure): L
 export async function makeModel(wb: ExcelJS.Workbook, s: TemplateStructure): Promise<Buffer> {
   for (const ws of [...wb.worksheets]) if (ws.name !== s.sheet) wb.removeWorksheet(ws.id);
   const ws = wb.getWorksheet(s.sheet)!;
-  const cols = [s.dateCol, s.descCol, ...s.columns.map(c => c.col)];
-  for (let r = s.firstDataRow; r <= Math.min(ws.rowCount, ROW_LIMIT); r++) for (const c of cols) {
-    const cell = ws.getCell(c + r);
-    if (cell.value !== null && !(typeof cell.value === 'object' && cell.value && 'formula' in cell.value)) cell.value = null;
-    if (cell.note) cell.note = undefined as unknown as string;
+  // Toda la zona de movimientos queda vacía (importes, sumas a mano, notas y comentarios del mes del modelo).
+  // Solo se conservan totales (SUMA/SUBTOTAL) que el estudio haya puesto debajo de los datos.
+  for (let r = s.firstDataRow; r <= Math.min(ws.rowCount, ROW_LIMIT); r++) {
+    ws.getRow(r).eachCell({ includeEmpty: false }, cell => {
+      const v = cell.value;
+      const formula = v && typeof v === 'object' && 'formula' in v ? String(v.formula) : '';
+      if (!/\b(SUM|SUMA|SUBTOTAL)\s*\(/i.test(formula)) cell.value = null;
+      if (cell.note) cell.note = undefined as unknown as string;
+    });
   }
   for (const ref of [s.openingCell, s.closingCell, s.periodCell, s.clientCell, s.accountCell]) if (ref) ws.getCell(ref).value = null;
+  // Arriba de los títulos: se borran los resultados guardados de las fórmulas (eran del mes del modelo; Excel los
+  // recalcula al abrir) y los tildes de revisión ("ok") de ese mes.
+  for (let r = 1; r < s.firstDataRow; r++) {
+    ws.getRow(r).eachCell({ includeEmpty: false }, cell => {
+      const v = cell.value;
+      if (v && typeof v === 'object' && ('formula' in v || 'sharedFormula' in v) && 'result' in v) {
+        const { result: _old, ...rest } = v as unknown as Record<string, unknown>;
+        cell.value = rest as unknown as ExcelJS.CellValue;
+      } else if (r < s.headerRow && typeof v === 'string' && /^\s*(ok|✓|✔|listo|revisado)\s*$/i.test(v)) cell.value = null;
+    });
+  }
   // Nombres definidos que apuntaban a las hojas borradas dejarían un Excel "dañado".
   const names = wb.definedNames as unknown as { model: { name: string; ranges: string[] }[] };
   const sheetOf = (range: string) => range.includes('!') ? range.slice(0, range.lastIndexOf('!')).replace(/^'|'$/g, '').replace(/''/g, "'") : null;
@@ -207,25 +298,69 @@ export async function makeModel(wb: ExcelJS.Workbook, s: TemplateStructure): Pro
 }
 
 const digits = (s: string) => s.replace(/\D/g, '');
+const words = (s: string) => normText(s).split(' ').filter(Boolean);
 /**
- * Celdas del encabezado del modelo que tienen el nombre del cliente o el número de cuenta:
- * en la salida se completan con los datos del resumen.
+ * Celdas del encabezado del modelo que tienen el nombre del cliente o el número de cuenta: en la salida se
+ * completan con los datos del resumen, con el mismo formato que usa el estudio ("CC - Cta Nro 334100000123456").
  */
 export function findIdentityCells(wb: ExcelJS.Workbook, s: TemplateStructure, clientName: string, accounts: string[]) {
   const ws = wb.getWorksheet(s.sheet)!;
   const wanted = new Set(accounts.map(digits).filter(d => d.length >= 5));
-  const client = clientName.toUpperCase().replace(/\s+/g, ' ').trim();
-  let clientCell: string | null = null, accountCell: string | null = null;
+  const client = words(clientName);
+  let clientCell: string | null = null, accountCell: string | null = null, accountFormat: string | null = null, clientText: string | null = null;
+  let looseAccount: { cell: string; format: string } | null = null;
   for (let r = 1; r < s.headerRow; r++) {
     ws.getRow(r).eachCell({ includeEmpty: false }, cell => {
       if (cell.isMerged && cell.master !== cell) return;
-      const text = cellText(cell.value).toUpperCase().replace(/\s+/g, ' ').trim();
-      if (!text || cell.formula) return;
-      if (!accountCell && wanted.has(digits(text)) && digits(text).length >= text.replace(/[^A-Z0-9]/g, '').length - 2) accountCell = cell.address;
-      else if (!clientCell && client.length > 3 && text === client) clientCell = cell.address;
+      const raw = cellText(cell.value).replace(/\s+/g, ' ').trim();
+      if (!raw || cell.formula) return;
+      const run = [...raw.matchAll(/\d[\d\-\/. ]*\d/g)].map(m => m[0].trim()).find(m => digits(m).length >= 8);
+      if (run && !accountCell) {
+        const format = raw.replace(run, /^\d+$/.test(run) ? '{n}' : '{cta}');
+        if (wanted.has(digits(run))) { accountCell = cell.address; accountFormat = format; return; }
+        if (!looseAccount && /\b(CTA|CUENTA|NRO|N°|CBU|C\.?C\.?|C\.?A\.?)\b/i.test(raw)) looseAccount = { cell: cell.address, format };
+      }
+      const w = words(raw);
+      // "FICTICIA" para "FICTICIA DEMO SRL": todas las palabras de la celda están en el nombre del cliente, en orden.
+      if (!clientCell && w.length && raw.length >= 3 && client.length && w.every((x, i) => client[i] === x)) {
+        clientCell = cell.address;
+        clientText = w.length === client.length ? null : raw;
+      }
     });
   }
-  return { clientCell, accountCell };
+  if (!accountCell && looseAccount) { accountCell = (looseAccount as { cell: string }).cell; accountFormat = (looseAccount as { format: string }).format; }
+  return { clientCell, accountCell, accountFormat, clientText };
+}
+
+/**
+ * Cómo nombra el estudio las hojas: "06", "06 45-6" (mes y final de la cuenta), "JUNIO 2025"…
+ * Devuelve un patrón si la mayoría de las hojas lo siguen.
+ */
+export function sheetNamePattern(wb: ExcelJS.Workbook, accounts: string[]): string | null {
+  const names = wb.worksheets.map(ws => ws.name.trim());
+  const MONTHS = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
+  const patterns = names.map(name => {
+    let m = /^(0[1-9]|1[0-2])$/.exec(name);
+    if (m) return '{MM}';
+    m = /^(0[1-9]|1[0-2])[\s._-]+(.+)$/.exec(name);
+    if (m) {
+      const tail = m[2];
+      if (accounts.some(a => a.endsWith(tail))) return `{MM} {CTA:${tail.length}}`;
+      if (/^\d+$/.test(tail) && accounts.some(a => digits(a).endsWith(tail))) return `{MM} {N:${tail.length}}`;
+      if (/^(19|20)\d{2}$/.test(tail)) return '{MM} {YYYY}';
+    }
+    const up = normText(name);
+    const month = MONTHS.find(x => up.startsWith(x));
+    if (month) {
+      const token = name === name.toUpperCase() ? '{MES}' : name[0] === name[0].toUpperCase() ? '{Mes}' : '{mes}';
+      return /\b(19|20)\d{2}\b/.test(up) ? `${token} {YYYY}` : token;
+    }
+    return null;
+  });
+  const counts = new Map<string, number>();
+  for (const p of patterns) if (p) counts.set(p, (counts.get(p) || 0) + 1);
+  const best = [...counts].sort((a, b) => b[1] - a[1])[0];
+  return best && best[1] >= Math.max(2, names.length * 0.6) ? best[0] : null;
 }
 
 /** Números de cuenta (solo dígitos) que aparecen en el encabezado de cualquier hoja del Excel. */

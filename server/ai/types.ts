@@ -14,6 +14,8 @@ export type ClassifyInput = {
   columns: TemplateColumn[];
   concepts: { id: string; text: string; side: Side; count: number; example: string }[];
   examples: { text: string; side: Side; column: string }[];
+  /** CUIT del titular: si aparece en el texto, es una transferencia entre sus cuentas. */
+  ownCuit?: string | null;
 };
 export type ClassifyItem = { id: string; column: string | null; type: string; confidence: number; reason: string };
 export type ClassifyResult = { items: ClassifyItem[] };

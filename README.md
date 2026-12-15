@@ -36,6 +36,7 @@ Los datos quedan en `data/` (SQLite y modelos de Excel). `data/` no entra en Git
 5. Subir agosto a noviembre en la misma carga: no debería preguntar nada.
 6. Nueva carga → `3-rivera-banco-litoral-2026-07.pdf` → "Usar ese formato": solo pregunta transferencias y conceptos propios.
 7. Forma de Macro (3 cuentas, pesos y dólares): nueva carga y subir juntos `4-demo-macro-2026-07.pdf`, `5-demo-macro-pesos-2025.xlsx` y `6-demo-macro-dolares-2025.xlsx`. Sale listo, sin dudas.
+8. Planilla **por categoría** (títulos en dos filas, conceptos propios del estudio, importes sumados por día): nueva carga y subir juntos `7-ficticia-categoria-2026-06.pdf` y `8-ficticia-categoria-2025.xlsx`. Pregunta 4 dudas agrupadas por tipo; el Excel sale con una fila por día y categoría, y una nota con los movimientos del banco.
 
 ## Verificar
 
