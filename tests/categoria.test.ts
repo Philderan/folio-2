@@ -5,7 +5,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import ExcelJS from 'exceljs';
 import { startServer, Client } from './helpers.js';
-import { categoriaPdf, categoriaWorkbook, FICTICIA, CUENTA, OPENING, CLOSING } from './categoria-fixtures.js';
+import { categoriaPdf, categoriaWorkbook, cortePdf, FICTICIA, CUENTA, OPENING, CLOSING } from './categoria-fixtures.js';
 import type { JobView, MovementView } from '../shared/types.js';
 
 let server: Awaited<ReturnType<typeof startServer>>;
@@ -114,4 +114,38 @@ test('planilla por categoría: dos filas de títulos, dudas por tipo, IVA 10,5 %
   let credits = 0, debits = 0;
   for (const r of rows) for (const [x, v] of Object.entries(r.cells)) { const n = cellNumber(v)!; if ('HIJ'.includes(x)) credits += n; else debits += n; }
   assert.equal(Math.round((OPENING + credits - debits) * 100) / 100, CLOSING);
+});
+
+test('cortes de mes: lo del 29 y 30/06 que llega en el resumen de julio va a la hoja de junio', async () => {
+  const c = new Client(server.base);
+  await c.req('POST', '/api/signup', { studioName: 'Estudio Cortes', name: 'Iris', email: 'iris@cortes.test', password: 'clave-segura-1', plan: 'starter' });
+  // El banco cierra el 28: junio llega repartido entre dos resúmenes.
+  const june = cortePdf('29/05/2026', '28/06/2026', 100000, [['30/05/26', 'N/D MANTENIMIENTO MENSUAL PAQUETE', -1000], ['10/06/26', 'TRANSF CLIENTE UNO 30711111118 FAC', 50000], ['27/06/26', 'IMP. AFIP', -8000]]);
+  const july = cortePdf('29/06/2026', '28/07/2026', june.closing, [['30/06/26', 'PAGO DE CHEQUE DE CAMARA', -7000], ['30/06/26', 'N/D MANTENIMIENTO MENSUAL PAQUETE', -1000], ['15/07/26', 'TRANSF CLIENTE UNO 30711111118 FAC', 20000]]);
+  const created = await c.req<JobView>('POST', '/api/jobs');
+  let job: JobView = await c.upload(created.id, [
+    { name: 'resumen-junio.pdf', buffer: june.buffer }, { name: 'resumen-julio.pdf', buffer: july.buffer },
+    { name: 'Planillas 2025.xlsx', buffer: await categoriaWorkbook(2025) },
+  ]);
+  const notice = job.messages.find(m => /Cortes de mes/.test(m.text))?.text || '';
+  assert.match(notice, /jun 2026\*\* queda completo con 2 resúmenes/);
+  assert.match(notice, /jul 2026\*\*: faltan del 29\/07 al 31\/07/);
+  assert.match(notice, /may 2026\*\*: del 01\/05 al 28\/05 está en el resumen anterior/);
+  // Un resumen que cierra el 28 cuenta como un mes, no como dos.
+  assert.equal((await c.req<{ statementsThisYear: number }>('GET', '/api/usage')).statementsThisYear, 2);
+  job = await c.req('POST', `/api/jobs/${job.id}/answers`, { answers: job.questions.filter(q => q.suggestion).map(q => ({ questionId: q.id, column: q.suggestion!.column })) });
+  const res = await c.req<Response>('GET', `/api/jobs/${job.id}/groups/${job.groups[0].id}/download`, undefined, true);
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(await res.arrayBuffer());
+  const tail = CUENTA.slice(-4);
+  assert.deepEqual(wb.worksheets.map(w => w.name), [`05 ${tail}`, `06 ${tail}`, `07 ${tail}`]);
+  const jun = wb.getWorksheet(`06 ${tail}`)!;
+  const dates = [];
+  for (let r = 26; r <= jun.rowCount; r++) if (jun.getCell('O' + r).value) dates.push((jun.getCell('O' + r).value as Date).toISOString().slice(0, 10));
+  assert.ok(dates.includes('2026-06-30') && dates.includes('2026-06-10'), dates.join(', '));
+  assert.equal(jun.getCell('L21').value, 99000, 'saldo al 31/05');
+  assert.equal(jun.getCell('L22').value, 133000, 'saldo al 30/06, aunque el resumen de junio cierre el 28');
+  assert.equal(jun.getCell('G1').note, undefined);
+  assert.match(String(wb.getWorksheet(`07 ${tail}`)!.getCell('G1').note), /faltan los movimientos del 29\/07 al 31\/07/);
+  assert.equal(wb.getWorksheet(`07 ${tail}`)!.getCell('L21').value, 133000);
 });

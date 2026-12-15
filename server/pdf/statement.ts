@@ -203,7 +203,26 @@ export function parseStatement(lines: Line[], hints: ReadingHints = {}): ParsedS
   }
   const dates = accounts.flatMap(a => a.movements.map(m => m.date)).sort();
   if (!dates.length) warnings.push('No encontré movimientos en el PDF.');
-  return { accounts: accounts.filter(a => a.movements.length || a.number), year, periodFrom: dates[0] || null, periodTo: dates.at(-1) || null, warnings };
+  // El período impreso ("Periodo del Extracto: 29/05/2026 al 28/06/2026") dice qué días cubre el resumen,
+  // aunque el primer o el último día no tengan movimientos. Solo se usa si contiene a los movimientos.
+  const printed = printedPeriod(lines);
+  const fits = printed && (!dates.length || (printed.from <= dates[0] && dates.at(-1)! <= printed.to));
+  return { accounts: accounts.filter(a => a.movements.length || a.number), year,
+    periodFrom: fits ? printed.from : dates[0] || null, periodTo: fits ? printed.to : dates.at(-1) || null, warnings };
+}
+
+const FULL_DATE = String.raw`(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4}|\d{2})`;
+function printedPeriod(lines: Line[]): { from: string; to: string } | null {
+  const re = new RegExp(`${FULL_DATE}\\s*(?:AL|A|HASTA|-|–)\\s*${FULL_DATE}`, 'i');
+  const iso = (d: string, m: string, y: string) => `${y.length === 2 ? '20' + y : y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
+  for (const line of lines.slice(0, 60)) {
+    const match = re.exec(line.tokens.map(t => t.text).join(' '));
+    if (!match) continue;
+    const from = iso(match[1], match[2], match[3]), to = iso(match[4], match[5], match[6]);
+    const span = (Date.parse(to) - Date.parse(from)) / 864e5;
+    if (Number.isFinite(span) && span >= 0 && span <= 400) return { from, to };
+  }
+  return null;
 }
 
 export function balanceDifference(account: RawAccount): number | null {

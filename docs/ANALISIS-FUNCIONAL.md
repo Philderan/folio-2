@@ -83,6 +83,17 @@ En la planilla por categoría:
 - Cada fila agrupada lleva una nota con los movimientos del banco que la componen, para poder rastrearla.
 - Los movimientos sin confirmar quedan en filas propias, en rojo, con el texto del banco.
 
+### 2.2.c Cortes de mes
+
+Muchos bancos cierran el resumen a mitad de mes (por ejemplo, el 28). Folio arma **una hoja por mes calendario y cuenta**, con los movimientos según **su fecha**, no según el resumen en el que llegaron:
+
+- Lo del 29 y 30/06 que llega en el resumen de julio va a la hoja de junio. Si los dos resúmenes están en la misma carga, junio sale completo en una sola hoja y los saldos se encadenan (saldo al 31/05 y al 30/06).
+- Folio lee el período impreso ("Periodo del Extracto: 29/05/2026 al 28/06/2026") para saber qué días cubre cada resumen, aunque esos días no tengan movimientos.
+- Si a un mes le faltan días, avisa en el chat ("julio: faltan del 29/07 al 31/07, vienen en el próximo resumen") y deja una nota en la celda del período de esa hoja. Los saldos de esa hoja son los de los días cubiertos.
+- Cupo: un resumen cuenta por los meses que cubre en al menos 15 días. El resumen del 29/05 al 28/06 cuenta como junio, no como mayo y junio.
+
+Hoy **no** se juntan resúmenes de cargas distintas: si junio ya se descargó en otra carga, los días 29 y 30 que llegan con julio salen en una hoja de junio aparte, con el aviso (ver supuesto I).
+
 ### 2.3 Resto del año del cliente A
 
 1. En la misma carga (o en una nueva) se suben los PDF de los meses restantes.
@@ -177,6 +188,8 @@ Volver a subir el mismo período de la misma cuenta no consume cuota. Al superar
 - **E.** Precios y cuotas: definidos sin hablar con clientes; revisar con los primeros estudios.
 - **F.** Planilla por categoría: ¿agrupar por día y categoría es lo que quiere el estudio también cuando Folio genera el Excel? (así cargaron 2025 y así salía Folio v1 para lo genérico; falta confirmarlo para cobros y pagos).
 - **G.** Pagos a la municipalidad: en 2025 aparecen una vez como categoría propia de tasa municipal en PAGOS; hoy Folio los pregunta junto con los pagos a terceros.
+- **I.** Cortes de mes entre cargas distintas. Opciones: (1) subir en la misma carga el resumen del mes y el siguiente (ya funciona); (2) que Folio guarde solo los días sueltos del mes incompleto hasta que llegue el próximo resumen, y entonces complete la hoja (implica guardar esos movimientos más de 72 h); (3) generar una hoja "complemento" con lo que faltó. Además: ¿algún cliente prefiere cortar por período del resumen y no por mes calendario?
+- **J.** Sección de criterios por cliente ("Observaciones / correcciones de criterio"): ver 11.
 - **H.** Transferencias entre cuentas propias desde otro banco contra las del mismo banco ("Transf. Mismo Tit. - <banco>"): Folio sugiere la más usada y pregunta; no siempre puede saber el banco de origen desde el texto.
 
 ## 9. Límites conocidos de esta versión
@@ -210,3 +223,18 @@ Resultado, contra una referencia escrita a mano desde esos comentarios (no desde
 | Saldo final calculado | — | coincide con el saldo inicial de julio en la planilla de la contadora |
 
 Sin confirmar: que el Excel agrupado se vea bien en Excel de escritorio (se revisó con ExcelJS, no con Excel), y que la contadora prefiera las filas agrupadas también para cobros y pagos.
+
+## 11. Propuesta: criterios del cliente (sin construir)
+
+Hoy los criterios existen, pero repartidos e invisibles: reglas por texto, reglas por tipo (de las dudas agrupadas), categorías aprendidas del Excel, separación de IVA, cuentas propias por CUIT, corte por mes calendario. Propuesta: una pestaña **Criterios** en cada cliente que los muestre juntos y en lenguaje de contador, por ejemplo:
+
+| Criterio | Origen | Desde |
+|---|---|---|
+| Transferencias y acreditaciones de terceros → COBRO VTAS — Cobros por Ventas | duda agrupada, confirmada por Ana | 06/2026 |
+| IVA al 10,5 % de intereses → IVA REDUC | regla general de Folio | siempre |
+| Nunca compensar una transferencia con su comisión | regla general de Folio | siempre |
+| Se corta por mes calendario | configuración del cliente | siempre |
+
+- Quién lo cambia: la contadora o el dueño del estudio; la empleada propone (por chat o en "Ver movimientos") y queda pendiente de aprobación. Respeta la decisión de que la empleada no crea reglas.
+- Cómo entra un criterio nuevo: escrito en una frase ("los cheques de cámara son pagos a proveedores"), y Folio lo traduce a una regla que muestra para confirmar; o leyendo los comentarios que la contadora deja en una columna del Excel corregido (como la columna Q del caso real) y proponiendo los criterios que surgen.
+- Observaciones por carga (algo puntual de ese mes) van como nota en la celda del Excel y no se convierten en regla.

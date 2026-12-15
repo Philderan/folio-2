@@ -5,7 +5,8 @@ import { destConcept, destLabel } from '../../shared/dest.js';
 
 /** column: destino ("columna" o "columna » concepto"). */
 export type OutputRow = { date: string; description: string; amount: number; column: string | null; pending: boolean; note?: string };
-export type OutputSheet = { name: string; period: string; account: string; opening: number | null; closing: number | null; rows: OutputRow[] };
+/** missing: aviso si el mes no está completo (resúmenes que cierran a mitad de mes). */
+export type OutputSheet = { name: string; period: string; account: string; opening: number | null; closing: number | null; rows: OutputRow[]; missing?: string };
 
 const MONTHS = ['ENERO', 'FEBRERO', 'MARZO', 'ABRIL', 'MAYO', 'JUNIO', 'JULIO', 'AGOSTO', 'SEPTIEMBRE', 'OCTUBRE', 'NOVIEMBRE', 'DICIEMBRE'];
 export const monthLabel = (period: string) => `${MONTHS[Number(period.slice(5, 7)) - 1]} ${period.slice(0, 4)}`;
@@ -85,6 +86,7 @@ export async function buildWorkbook(model: Buffer, s: TemplateStructure, sheets:
     // ExcelJS devuelve las combinaciones como "merges" pero al asignar las lee de "mergeCells".
     ws.model = { ...model, mergeCells: (model as unknown as { merges: string[] }).merges, name: ws.name, id: ws.id } as typeof ws.model;
     if (s.periodCell) ws.getCell(s.periodCell).value = monthLabel(spec.period);
+    if (spec.missing) ws.getCell(s.periodCell || `${s.dateCol}${s.headerRow}`).note = spec.missing;
     if (s.clientCell) ws.getCell(s.clientCell).value = s.clientText && clientName.toUpperCase().startsWith(s.clientText.toUpperCase()) ? s.clientText : clientName;
     if (s.accountCell) {
       const format = s.accountFormat || '{cta}';

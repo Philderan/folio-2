@@ -23,6 +23,8 @@ type Movement = { id: string; date: string; description: string; debit: number; 
 type Statement = {
   id: string; fileName: string; bankKey: string; bankName: string; accountId: string; accountNumber: string; currency: Currency;
   periodFrom: string; periodTo: string; opening: number | null; closing: number | null; difference: number | null; movements: Movement[]; count: number;
+  /** Período impreso en el resumen (puede cerrar, por ejemplo, el 28): define qué días del mes están cubiertos. */
+  coverFrom?: string | null; coverTo?: string | null;
 };
 type Group = { id: string; bankKey: string; bankName: string; currency: Currency; templateId: string | null; inherited: boolean; learnedRules: number };
 type AiCacheItem = { column: string | null; type: string; confidence: number; reason: string };
@@ -127,6 +129,7 @@ export async function addFiles(user: SessionUser, jobId: string, files: Upload[]
     try { await addPdf(user, row, data, f, ctx); }
     catch (error) { message(jobId, 'folio', `**${f.originalname}**: ${(error as Error).message}`, 'error'); }
   }
+  if (pdfs.length) { const note = cutoffNote(data); if (note) message(jobId, 'folio', note); }
   for (const f of excels) {
     try { await addExcel(user, row, data, f.originalname, f.buffer, ctx, targetGroupId); }
     catch (error) { message(jobId, 'folio', `**${f.originalname}**: ${(error as Error).message}`, 'error'); }
@@ -184,8 +187,10 @@ async function addPdf(user: SessionUser, row: JobRow, data: JobData, file: Uploa
       lines.push(`Cta. ${account.number}: ese período ya estaba cargado, no lo sumé de nuevo.`);
       continue;
     }
-    // Cupo del plan: cada cuenta y mes cuenta una vez por año.
-    const months = [...new Set(account.movements.map(m => m.date.slice(0, 7)))];
+    // Cupo del plan: cada cuenta y mes cuenta una vez por año. Un resumen que cierra el 28 cuenta por el mes
+    // que cubre en su mayor parte, no por los días sueltos del mes anterior.
+    const coverFrom = read.periodFrom || periodFrom, coverTo = read.periodTo || periodTo;
+    const months = coverFrom && coverTo ? billedMonths(coverFrom, coverTo) : [...new Set(account.movements.map(m => m.date.slice(0, 7)))];
     if (!months.length && periodFrom) months.push(periodFrom.slice(0, 7));
     tx(() => {
       const year = String(new Date().getFullYear());
@@ -202,6 +207,7 @@ async function addPdf(user: SessionUser, row: JobRow, data: JobData, file: Uploa
     data.statements.push({
       id: id(), fileName: file.originalname, bankKey: read.bankKey, bankName: read.bankName, accountId: acc.id, accountNumber: account.number,
       currency: account.currency, periodFrom, periodTo, opening: account.opening, closing: account.closing, difference: account.difference, movements, count: movements.length,
+      coverFrom: coverFrom || null, coverTo: coverTo || null,
     });
     if (!data.groups.some(g => g.bankKey === read.bankKey && g.currency === account.currency)) {
       const template = one<{ id: string }>('SELECT id FROM templates WHERE studio_id = ? AND client_id = ? AND bank_key = ? AND currency = ? ORDER BY created DESC',
@@ -216,6 +222,55 @@ async function addPdf(user: SessionUser, row: JobRow, data: JobData, file: Uploa
   if (isNewClient) extras.push(`**${client.name}**${client.cuit ? ` (CUIT ${client.cuit})` : ''} es un cliente nuevo: lo agregué a tu lista.`);
   message(row.id, 'folio', [`Leí **${file.originalname}**:`, ...lines.map(l => '- ' + l), ...extras].join('\n'));
   updateTitle(row, data);
+}
+
+// ---------- Cortes de mes ----------
+// Los movimientos van a la hoja del mes de su fecha, no del resumen: si el banco cierra el 28/06, lo del 29 y 30/06
+// llega en el resumen de julio pero va a la hoja de junio.
+
+const day = (d: string) => Date.parse(d + 'T00:00:00Z');
+const addDays = (d: string, n: number) => new Date(day(d) + n * 864e5).toISOString().slice(0, 10);
+const monthEnd = (m: string) => { const [y, mo] = m.split('-').map(Number); return new Date(Date.UTC(y, mo, 0)).toISOString().slice(0, 10); };
+const dm = (d: string) => `${d.slice(8, 10)}/${d.slice(5, 7)}`;
+const coverOf = (s: Statement) => ({ from: s.coverFrom || s.periodFrom, to: s.coverTo || s.periodTo });
+
+/** Meses que factura un resumen: los que cubre al menos 15 días (o, si es corto, el que más cubre). */
+function billedMonths(from: string, to: string): string[] {
+  const days = new Map<string, number>();
+  for (let d = from; d <= to && days.size < 40; d = addDays(d, 1)) days.set(d.slice(0, 7), (days.get(d.slice(0, 7)) || 0) + 1);
+  const full = [...days].filter(([, n]) => n >= 15).map(([m]) => m);
+  return full.length ? full : [...days].sort((a, b) => b[1] - a[1]).slice(0, 1).map(([m]) => m);
+}
+
+/** Días de un mes que no cubre ningún resumen de la cuenta, separados en "antes" y "después" de lo cubierto. */
+function monthGaps(month: string, list: Statement[]) {
+  const covers = list.map(coverOf).filter(c => c.from && c.to);
+  if (!covers.length) return { before: null, after: null };
+  const covered = (d: string) => covers.some(c => c.from <= d && d <= c.to);
+  const first = `${month}-01`, last = monthEnd(month);
+  let a = first; while (a <= last && !covered(a)) a = addDays(a, 1);
+  let b = last; while (b >= first && !covered(b)) b = addDays(b, -1);
+  if (a > last) return { before: null, after: null };
+  return { before: a > first ? [first, addDays(a, -1)] as const : null, after: b < last ? [addDays(b, 1), last] as const : null };
+}
+
+/** Aviso en el chat cuando un resumen no coincide con el mes calendario. */
+function cutoffNote(data: JobData): string | null {
+  const lines: string[] = [];
+  const byAccount = new Map<string, Statement[]>();
+  for (const s of data.statements) byAccount.set(s.accountId, [...(byAccount.get(s.accountId) || []), s]);
+  for (const list of byAccount.values()) {
+    const months = [...new Set(list.flatMap(s => s.movements.map(m => m.date.slice(0, 7))))].sort();
+    for (const month of months) {
+      const { before, after } = monthGaps(month, list);
+      const name = shortMonth(month);
+      const sources = list.filter(s => s.movements.some(m => m.date.startsWith(month))).length;
+      if (!before && !after) { if (sources > 1) lines.push(`Cta. ${list[0].accountNumber} · **${name}** queda completo con ${sources} resúmenes ✓`); continue; }
+      if (before) lines.push(`Cta. ${list[0].accountNumber} · **${name}**: del ${dm(before[0])} al ${dm(before[1])} está en el resumen anterior. Si ese mes ya lo entregaste, estos movimientos hay que sumarlos a esa hoja; si no, subí acá el resumen anterior y lo completo.`);
+      if (after) lines.push(`Cta. ${list[0].accountNumber} · **${name}**: faltan del ${dm(after[0])} al ${dm(after[1])}, que vienen en el próximo resumen. Si lo subís en esta carga, completo la hoja.`);
+    }
+  }
+  return lines.length ? ['**Cortes de mes.** Cada movimiento va a la hoja del mes de su fecha, aunque llegue en otro resumen:', ...lines.map(l => '- ' + l)].join('\n') : null;
 }
 
 function updateTitle(row: JobRow, data: JobData) {
@@ -653,30 +708,39 @@ export async function download(user: SessionUser, jobId: string, groupId: string
   for (const s of statementsOf(data, g)) byAccount.set(s.accountNumber, [...(byAccount.get(s.accountNumber) || []), s]);
   const multi = byAccount.size > 1;
   for (const [account, list] of byAccount) {
-    list.sort((a, b) => a.periodFrom.localeCompare(b.periodFrom));
+    // Una hoja por cuenta y mes calendario, juntando los resumenes que aportan días a ese mes.
+    list.sort((a, b) => (coverOf(a).from || '').localeCompare(coverOf(b).from || ''));
+    const buckets = new Map<string, { opening: number | null; closing: number | null; rows: Movement[] }>();
     for (const s of list) {
       let running = s.opening;
-      const months = [...new Set(s.movements.map(m => m.date.slice(0, 7)))].sort();
-      // Una cuenta sin movimientos igual lleva su hoja con los saldos del período.
-      if (!months.length && s.periodTo) months.push(s.periodTo.slice(0, 7));
-      for (const period of months) {
-        const rows = s.movements.filter(m => m.date.startsWith(period));
-        const opening = running;
-        const closing = opening === null ? null : Math.round(rows.reduce((t, m) => t + m.credit - m.debit, opening) * 100) / 100;
-        running = closing;
-        const label = monthLabel(period);
-        const fallback = (multi ? `${label} ${account}` : label).replace(/^(\w)(\w*)/, (_m, a: string, b: string) => a + b.toLowerCase());
-        sheets.push({
-          name: pattern ? sheetNameFor(pattern, period, account) : fallback,
-          period, account, opening, closing: rows.length ? closing : (s.closing ?? closing),
-          rows: rows.map(m => {
-            const c = classifyMovement(data, g, m, ctx);
-            const column = c.column ?? c.suggestion?.column ?? null;
-            return { date: m.date, description: m.description, amount: m.debit || m.credit, column, pending: !c.column,
-              note: c.column ? undefined : `Sin confirmar en Folio${c.suggestion ? `: sugerido ${destText(c.suggestion.column)}` : ''}.` };
-          }),
-        });
+      for (const m of s.movements) {
+        const month = m.date.slice(0, 7);
+        const b = buckets.get(month) || { opening: running, closing: running, rows: [] };
+        b.rows.push(m);
+        running = running === null ? null : Math.round((running + m.credit - m.debit) * 100) / 100;
+        b.closing = running;
+        buckets.set(month, b);
       }
+      // Una cuenta sin movimientos igual lleva su hoja con los saldos del período.
+      const quiet = (coverOf(s).to || '').slice(0, 7);
+      if (!s.movements.length && quiet && !buckets.has(quiet)) buckets.set(quiet, { opening: s.opening, closing: s.closing ?? s.opening, rows: [] });
+    }
+    for (const [period, bucket] of [...buckets].sort((x, y) => x[0].localeCompare(y[0]))) {
+      const label = monthLabel(period);
+      const fallback = (multi ? `${label} ${account}` : label).replace(/^(\w)(\w*)/, (_m, a: string, b: string) => a + b.toLowerCase());
+      const { before, after } = monthGaps(period, list);
+      const missing = [before && `del ${dm(before[0])} al ${dm(before[1])} (están en el resumen anterior)`, after && `del ${dm(after[0])} al ${dm(after[1])} (vienen en el próximo resumen)`].filter(Boolean);
+      sheets.push({
+        name: pattern ? sheetNameFor(pattern, period, account) : fallback,
+        period, account, opening: bucket.opening, closing: bucket.closing,
+        missing: missing.length ? `Hoja incompleta: faltan los movimientos ${missing.join(' y ')}. Los saldos son los de los días cubiertos.` : undefined,
+        rows: bucket.rows.map(m => {
+          const c = classifyMovement(data, g, m, ctx);
+          const column = c.column ?? c.suggestion?.column ?? null;
+          return { date: m.date, description: m.description, amount: m.debit || m.credit, column, pending: !c.column,
+            note: c.column ? undefined : `Sin confirmar en Folio${c.suggestion ? `: sugerido ${destText(c.suggestion.column)}` : ''}.` };
+        }),
+      });
     }
   }
   if (pattern) sheets.sort((a, b) => a.period.localeCompare(b.period) || a.name.localeCompare(b.name));

@@ -118,3 +118,24 @@ export async function categoriaWorkbook(year: number): Promise<Buffer> {
   }
   return Buffer.from(await book.xlsx.writeBuffer());
 }
+
+/** Resumen con período a mitad de mes (por ejemplo, cierre el 28): movimientos como [dd/mm/aa, texto, importe con signo]. */
+export function cortePdf(from: string, to: string, opening: number, movs: [string, string, number][]) {
+  let y = 810;
+  const lines: L[] = [];
+  const line = (items: Item[], step = 12) => { lines.push({ y: (y -= step), items }); };
+  line([[26, 'Resumen General'], [330, `Periodo del Extracto: ${from} al ${to}`]]);
+  line([[72, 'Sr(es):'], [330, 'CIUDAD FICTICIA (1234)']]);
+  line([[72, FICTICIA.name], [330, `C.U.I.T ${FICTICIA.cuit.replace(/-/g, '')}`]]);
+  line([[29, `CUENTA CORRIENTE BANCARIA NRO.: ${CUENTA}`]], 18);
+  line([[37, 'FECHA'], [138, 'DESCRIPCION'], [264, 'REFERENCIA'], [340, 'DEBITOS'], [419, 'CREDITOS'], [516, 'SALDO']]);
+  let balance = opening;
+  line([[96, 'SALDO ULTIMO EXTRACTO'], [516, money(balance)]]);
+  for (const [date, text, amount] of movs) {
+    balance += amount;
+    line([[33, date], [71, text], [264, '0'], amount < 0 ? [340, money(-amount)] : [419, money(amount)], [516, money(balance)]]);
+  }
+  line([[96, `SALDO FINAL AL DIA ${to}`], [516, money(balance)]]);
+  lines.push({ y: 30, items: [[26, 'Banco Macro S.A. - C.U.I.T. 30-50001008-4']] });
+  return { buffer: pdf([lines]), closing: balance };
+}
