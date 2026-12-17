@@ -24,7 +24,7 @@ Folio lee el `.env` de la carpeta desde donde se arranca (o el archivo que indiq
 PORT=3000
 FOLIO_DATA_DIR=./data
 OPENAI_API_KEY=sk-...           # sin clave, Folio usa el motor local (sin costo, más preguntas)
-FOLIO_SIGNUP=closed             # los estudios los crea el administrador
+FOLIO_SIGNUP=approval           # registro libre; procesan cuando el admin los habilita (closed: sin registro)
 FOLIO_CONTACT=https://wa.me/549XXXXXXXXXX   # o un correo: lo ven quienes quieren contratar
 FOLIO_SECURE_COOKIE=1           # solo si el sitio va por https
 ```

@@ -15,25 +15,28 @@ Folio convierte los PDF digitales de los resúmenes bancarios de los clientes de
 
 ### 2.1 Alta del estudio (una vez por estudio)
 
-Mientras no haya cobro en línea, **el alta la hace el administrador de Folio** (`FOLIO_SIGNUP=closed`, valor por defecto):
+Sin cobro en línea, el alta es **artesanal**: el estudio se registra solo, pero **no procesa hasta que el administrador lo habilita** (`FOLIO_SIGNUP=approval`, valor por defecto):
 
-1. **Landing** (`#/`): explica el producto y muestra los planes. Los botones dicen "Pedir acceso" / "Consultar" y llevan al contacto configurado (`FOLIO_CONTACT`: WhatsApp o correo).
-2. El administrador entra a **`#/admin`** y crea el estudio: nombre, plan y titular (nombre y correo). Folio genera una **contraseña temporal** y muestra un mensaje listo para copiar y mandar.
-3. La titular ingresa con la temporal y **Folio le pide elegir su propia contraseña** antes de seguir.
-4. La titular (o el administrador) suma al equipo desde **Equipo**: también reciben contraseña temporal y la cambian al primer ingreso. Cada persona puede cambiar su contraseña desde el ícono de llave (Mi cuenta).
-5. El estudio arranca **vacío**: sin clientes, sin bancos propios, sin reglas.
+1. **Portada** (`#/`): explica el producto, sin planes ni precios. Dos botones: **Ingresar** y **Registrarte**.
+2. **Registrarte** (`#/registro`): nombre del estudio, nombre, correo y contraseña. Se crea el estudio (plan Starter) con esa persona como titular y entra enseguida.
+3. Mientras no esté habilitado, puede recorrer la app pero **no subir ni procesar**: una franja arriba lo explica y el servidor rechaza subidas, respuestas y descargas.
+4. El administrador ve el estudio primero en la lista, marcado **"Pendiente de habilitar"**, y le pone el tilde **Habilitado**. Desde ese momento puede cargar. Sacar el tilde vuelve a frenar el procesamiento (sin impedir que entren).
+5. La titular (o el administrador) suma al equipo desde **Equipo**: reciben contraseña temporal y la cambian al primer ingreso. Cada persona puede cambiar su contraseña desde el ícono de llave (Mi cuenta).
+6. El estudio arranca **vacío**: sin clientes, sin bancos propios, sin reglas.
 
-Con `FOLIO_SIGNUP=open` vuelve el alta libre desde la web (`#/registro`), pensada para cuando haya cobro integrado.
+El administrador también puede crear el estudio él mismo desde `#/admin` (nombre, plan y titular): queda habilitado y Folio genera una **contraseña temporal** para pasarle a la titular, que la cambia al primer ingreso.
+
+Otros modos: `FOLIO_SIGNUP=closed` (sin registro: solo crea estudios el administrador; la portada dice "Pedir acceso" y lleva a `FOLIO_CONTACT`) y `FOLIO_SIGNUP=open` (habilitado al registrarse; para pruebas y desarrollo).
 
 ### 2.1.b Panel del administrador
 
 - Lista de estudios con usuarios, clientes, resúmenes del año contra la cuota, costo de IA del mes y última actividad.
-- Crear estudio con titular; agregar usuarios (titular o usuario); generar contraseña nueva (cierra sus sesiones); quitar acceso; cambiar plan; suspender o reactivar un estudio.
+- Crear estudio con titular; agregar usuarios (titular o usuario); generar contraseña nueva (cierra sus sesiones); quitar acceso; cambiar plan; tilde **Habilitado** por estudio (los pendientes aparecen primero).
 - **Entrar** a un estudio: el administrador ve y usa Folio como ese estudio (una franja ámbar lo recuerda) para probar o ayudar; "Volver al panel" sale.
 - **Mi espacio de prueba**: un estudio interno del administrador, que no se lista ni ve nadie más.
 - El primer administrador se crea en el servidor con `npm run admin -- correo "Nombre"` (ver `docs/DEPLOY.md`).
 
-**Cobro (pendiente):** la opción natural en Argentina son las suscripciones de Mercado Pago (débito mensual con tarjeta), con alta automática del estudio al confirmarse el pago. Hasta entonces, el plan lo cambia el administrador y la pantalla "Plan y consumo" ofrece "Pedir el cambio".
+**Cobro (pendiente):** la opción natural en Argentina son las suscripciones de Mercado Pago (débito mensual con tarjeta), con alta automática del estudio al confirmarse el pago. Hasta entonces, el plan lo cambia solo el administrador y la pantalla "Plan y consumo" ofrece "Pedir el cambio".
 
 ### 2.2 Primera carga de un cliente (cliente A)
 

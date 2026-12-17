@@ -25,7 +25,7 @@ function studioRow(studioId: string): AdminStudio {
 export function adminRoutes(app: Express, route: Route) {
   app.get('/api/admin/studios', route(req => {
     requireAdmin(req);
-    return all<{ id: string }>('SELECT id FROM studios WHERE id <> ? ORDER BY created DESC', ADMIN_STUDIO).map(s => studioRow(s.id));
+    return all<{ id: string }>('SELECT id FROM studios WHERE id <> ? ORDER BY active, created DESC', ADMIN_STUDIO).map(s => studioRow(s.id));
   }));
 
   app.post('/api/admin/studios', route(req => {
@@ -52,7 +52,6 @@ export function adminRoutes(app: Express, route: Route) {
     if (typeof req.body?.name === 'string' && req.body.name.trim()) run('UPDATE studios SET name = ? WHERE id = ?', req.body.name.trim(), studio.id);
     if (typeof req.body?.active === 'boolean') {
       run('UPDATE studios SET active = ? WHERE id = ?', req.body.active ? 1 : 0, studio.id);
-      if (!req.body.active) run('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE studio_id = ?)', studio.id);
     }
     return studioRow(studio.id);
   }));

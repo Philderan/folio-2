@@ -253,7 +253,7 @@ table.movs select { background: transparent; border: 1px solid var(--line-2); bo
 .client-card .cuit { color: var(--muted-2); font-size: 12px; }
 .client-card ul { list-style: none; padding: 0; margin: 0; display: grid; gap: 5px; font-size: 12.5px; color: var(--text-2); }
 .client-card li { display: flex; gap: 7px; align-items: center; }
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 22px; }
+.stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 22px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px 16px; }
 .stat small { color: var(--muted); font-size: 12px; }
 .stat div { font-size: 24px; font-weight: 600; letter-spacing: -.5px; margin-top: 6px; }
@@ -310,13 +310,15 @@ table.plain td.num, table.plain th.num { text-align: right; font-variant-numeric
 .admin-form { margin-bottom: 18px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
 .studio-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); margin-bottom: 10px; }
-.studio-card.inactive { opacity: .7; }
+.studio-card.inactive { border-color: var(--amber-line); }
 .studio-main { display: grid; grid-template-columns: minmax(180px, 1.2fr) 2fr auto; gap: 14px; align-items: center; padding: 12px 14px; }
-.studio-toggle { background: none; border: 0; color: var(--text); display: flex; align-items: center; gap: 8px; padding: 4px 0; text-align: left; min-width: 0; }
+.studio-toggle { background: none; border: 0; color: var(--text); display: flex; align-items: center; gap: 8px; padding: 4px 0; text-align: left; min-width: 0; flex-wrap: wrap; }
 .studio-name { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .studio-stats { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: 12px; color: var(--text-2); }
 .studio-stats strong { color: var(--text); font-weight: 600; }
 .studio-actions { display: flex; gap: 8px; align-items: center; }
+.enable-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; white-space: nowrap; }
+.enable-toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
 .input.small { padding: 7px 9px; font-size: 12px; width: auto; }
 .studio-users { border-top: 1px solid var(--line); padding: 4px 14px 14px; }
 .studio-users .table-wrap { margin-bottom: 12px; }

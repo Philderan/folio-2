@@ -137,13 +137,15 @@ export type ClientView = {
 
 export type Me = {
   user: { id: string; name: string; email: string; role: 'owner' | 'member'; admin: boolean; mustChange: boolean };
-  studio: { id: string; name: string; plan: Plan };
+  /** enabled: el administrador lo habilitó para procesar (los registrados desde la web arrancan sin habilitar). */
+  studio: { id: string; name: string; plan: Plan; enabled: boolean };
   usage: { statementsThisYear: number; aiUsdThisMonth: number };
   /** Administrador de Folio trabajando dentro de un estudio. */
   acting: boolean;
 };
 
 export type PublicConfig = { signupOpen: boolean; contact: string };
+/** active: habilitado para procesar. */
 
 export type AdminStudio = {
   id: string; name: string; plan: PlanId; active: boolean; created: string;

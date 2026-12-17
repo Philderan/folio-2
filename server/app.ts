@@ -3,14 +3,14 @@ import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import path from 'node:path';
 import fs from 'node:fs';
-import { addMember, changePassword, loadUser, login, logout, requireUser, signup } from './auth.js';
+import { addMember, changePassword, loadUser, login, logout, requireEnabled, requireUser, signup } from './auth.js';
 import { adminRoutes } from './admin.js';
 import { HttpError } from './errors.js';
 import { all, month, one, run } from './db.js';
 import { plans, planById, isPlan } from '../shared/plans.js';
 import { addFiles, answer, chat, createJob, deleteJob, download, listJobs, movements, setColumnSide, useStudioTemplate, view } from './jobs.js';
 import { studioSpend } from './ai/index.js';
-import { aiMode, ai, signupOpen, contact } from './config.js';
+import { aiMode, ai, signupOpen, signupMode, contact } from './config.js';
 import type { ClientView, Me, PublicConfig, UsageView } from '../shared/types.js';
 import type { SessionUser } from './auth.js';
 
@@ -26,7 +26,7 @@ function me(user: SessionUser): Me {
   const s = one<{ name: string; plan: string }>('SELECT name, plan FROM studios WHERE id = ?', user.studio_id)!;
   return {
     user: { id: user.id, name: user.name, email: user.email, role: user.role, admin: user.admin, mustChange: user.mustChange },
-    studio: { id: user.studio_id, name: s.name, plan: planById(s.plan) },
+    studio: { id: user.studio_id, name: s.name, plan: planById(s.plan), enabled: user.enabled },
     usage: { statementsThisYear: statementsThisYear(user.studio_id), aiUsdThisMonth: studioSpend(user.studio_id) },
     acting: user.acting,
   };
@@ -57,7 +57,7 @@ export function createApp() {
   app.put('/api/studio/plan', route(req => {
     const user = requireUser(req);
     if (user.role !== 'owner') throw new HttpError(403, 'Solo la persona titular puede cambiar el plan.');
-    if (!signupOpen && !user.admin) throw new HttpError(403, 'Para cambiar de plan escribinos: lo activamos nosotros mientras no haya cobro en línea.');
+    if (signupMode !== 'open' && !user.admin) throw new HttpError(403, 'Para cambiar de plan escribinos: lo activamos nosotros mientras no haya cobro en línea.');
     if (!isPlan(req.body?.plan)) throw new HttpError(400, 'Plan inválido.');
     run('UPDATE studios SET plan = ? WHERE id = ?', req.body.plan, user.studio_id);
     return me(user);
@@ -94,20 +94,20 @@ export function createApp() {
   }));
 
   app.get('/api/jobs', route(req => listJobs(requireUser(req))));
-  app.post('/api/jobs', route(req => { const user = requireUser(req); return view(user, createJob(user)); }));
+  app.post('/api/jobs', route(req => { const user = requireEnabled(req); return view(user, createJob(user)); }));
   app.get('/api/jobs/:id', route(req => view(requireUser(req), String(req.params.id))));
   app.delete('/api/jobs/:id', route(req => { deleteJob(requireUser(req), String(req.params.id)); return { ok: true }; }));
   app.post('/api/jobs/:id/files', upload.array('files'), route(req => {
     const files = ((req.files as Express.Multer.File[]) || []).map(f => ({ originalname: fixName(f.originalname), buffer: f.buffer }));
-    return addFiles(requireUser(req), String(req.params.id), files, req.query.groupId ? String(req.query.groupId) : undefined);
+    return addFiles(requireEnabled(req), String(req.params.id), files, req.query.groupId ? String(req.query.groupId) : undefined);
   }));
-  app.post('/api/jobs/:id/answers', route(req => answer(requireUser(req), String(req.params.id), Array.isArray(req.body?.answers) ? req.body.answers : [])));
-  app.post('/api/jobs/:id/chat', route(req => chat(requireUser(req), String(req.params.id), String(req.body?.message || ''))));
-  app.post('/api/jobs/:id/groups/:groupId/template', route(req => useStudioTemplate(requireUser(req), String(req.params.id), String(req.params.groupId), String(req.body?.templateId || ''))));
-  app.put('/api/jobs/:id/groups/:groupId/columns/:col', route(req => setColumnSide(requireUser(req), String(req.params.id), String(req.params.groupId), String(req.params.col), req.body?.side === 'credit' ? 'credit' : 'debit')));
+  app.post('/api/jobs/:id/answers', route(req => answer(requireEnabled(req), String(req.params.id), Array.isArray(req.body?.answers) ? req.body.answers : [])));
+  app.post('/api/jobs/:id/chat', route(req => chat(requireEnabled(req), String(req.params.id), String(req.body?.message || ''))));
+  app.post('/api/jobs/:id/groups/:groupId/template', route(req => useStudioTemplate(requireEnabled(req), String(req.params.id), String(req.params.groupId), String(req.body?.templateId || ''))));
+  app.put('/api/jobs/:id/groups/:groupId/columns/:col', route(req => setColumnSide(requireEnabled(req), String(req.params.id), String(req.params.groupId), String(req.params.col), req.body?.side === 'credit' ? 'credit' : 'debit')));
   app.get('/api/jobs/:id/groups/:groupId/movements', route(req => movements(requireUser(req), String(req.params.id), String(req.params.groupId))));
   app.get('/api/jobs/:id/groups/:groupId/download', route(async (req, res) => {
-    const file = await download(requireUser(req), String(req.params.id), String(req.params.groupId));
+    const file = await download(requireEnabled(req), String(req.params.id), String(req.params.groupId));
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.name)}`);
     res.end(file.buffer);

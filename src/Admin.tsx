@@ -130,7 +130,7 @@ function StudioRow({ studio, onChanged, onCredentials, onEnter }: { studio: Admi
         <button className="studio-toggle" onClick={() => setOpen(!open)} aria-expanded={open}>
           {open ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
           <span className="studio-name"><Building2 size={15} /> {studio.name}</span>
-          {!studio.active && <span className="chip">Suspendido</span>}
+          {!studio.active && <span className="chip questions">Pendiente de habilitar</span>}
         </button>
         <div className="studio-stats">
           <span><strong>{studio.users}</strong> usuarios</span>
@@ -140,6 +140,10 @@ function StudioRow({ studio, onChanged, onCredentials, onEnter }: { studio: Admi
           <span className="hint">Actividad {fmtDate(studio.lastActivity)}</span>
         </div>
         <div className="studio-actions">
+          <label className="enable-toggle" title="Sin habilitar, el estudio puede entrar pero no procesar resúmenes">
+            <input type="checkbox" checked={studio.active} aria-label={`Habilitar ${studio.name}`} data-testid="studio-enabled"
+              onChange={e => void update({ active: e.target.checked })} /> Habilitado
+          </label>
           <select className="input small" aria-label={`Plan de ${studio.name}`} value={studio.plan} onChange={e => void update({ plan: e.target.value })}>
             {plans.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
@@ -150,10 +154,7 @@ function StudioRow({ studio, onChanged, onCredentials, onEnter }: { studio: Admi
         <>
           <StudioUsers studio={studio} onCredentials={onCredentials} />
           <div className="studio-foot">
-            <span className="hint">Alta {fmtDate(studio.created)}</span>
-            <button className="link-btn" onClick={() => {
-              if (studio.active ? confirm(`¿Suspender a ${studio.name}? Nadie del estudio podrá ingresar hasta reactivarlo.`) : true) void update({ active: !studio.active });
-            }}>{studio.active ? 'Suspender acceso' : 'Reactivar acceso'}</button>
+            <span className="hint">Alta {fmtDate(studio.created)} · Sin el tilde "Habilitado" el estudio puede entrar pero no procesar.</span>
           </div>
         </>
       )}
@@ -193,7 +194,8 @@ export function AdminPanel({ me, refreshMe }: { me: Me; refreshMe: () => Promise
         {credentials && <CredentialsCard credentials={credentials} onClose={() => setCredentials(null)} />}
         {studios && (
           <div className="stats">
-            <div className="stat"><small>Estudios activos</small><div>{studios.filter(s => s.active).length}</div></div>
+            <div className="stat"><small>Estudios habilitados</small><div>{studios.filter(s => s.active).length}</div></div>
+            <div className="stat"><small>Pendientes de habilitar</small><div>{studios.filter(s => !s.active).length}</div></div>
             <div className="stat"><small>Usuarios</small><div>{studios.reduce((s, x) => s + x.users, 0)}</div></div>
             <div className="stat"><small>Resúmenes este año</small><div>{total.toLocaleString('es-AR')}</div></div>
             <div className="stat"><small>IA este mes</small><div>{usd(ai)}</div></div>

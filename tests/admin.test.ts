@@ -80,12 +80,14 @@ test('super admin: estudios, usuarios, contraseñas y entrar como estudio', asyn
   const fromTeam = await olga.req('POST', '/api/team', { name: 'Leo', email: 'leo@sur.test' });
   assert.match(fromTeam.credentials.password, /^\w{4}-\w{4}-\w{4}$/);
 
-  // Suspender: nadie del estudio puede entrar.
+  // Sacarle el tilde "Habilitado": puede entrar y ver, pero no procesar.
   await admin.req('PUT', `/api/admin/studios/${studioId}`, { active: false });
-  await assert.rejects(login('olga@sur.test', 'olga-clave-1'), /suspendido/);
-  await assert.rejects(olga.req('GET', '/api/jobs'), /sesión terminó/);
+  const olga2 = await login('olga@sur.test', 'olga-clave-1');
+  assert.equal((await olga2.req('GET', '/api/me')).studio.enabled, false);
+  assert.equal((await olga2.req('GET', '/api/jobs')).length, 2);
+  await assert.rejects(olga2.req('POST', '/api/jobs'), /no está habilitado/);
   await admin.req('PUT', `/api/admin/studios/${studioId}`, { active: true });
-  await login('olga@sur.test', 'olga-clave-1');
+  await olga2.req('POST', '/api/jobs');
 
   // Recuperar el acceso del admin desde la consola.
   const again = ensureAdmin('admin@folio.test', 'Admin Folio');

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Plus, Users, Building2, Gauge, LogOut, Menu, Trash2, KeyRound, ShieldCheck, ArrowLeft } from 'lucide-react';
+import { Plus, Users, Building2, Gauge, LogOut, Menu, Trash2, KeyRound, ShieldCheck, ArrowLeft, Hourglass } from 'lucide-react';
 import { api } from './api';
 import { Brand, initials } from './ui';
 import { go, type Route } from './main';
@@ -86,6 +86,12 @@ export function Workspace({ me, route, refreshMe }: { me: Me; route: Route; refr
             <ShieldCheck size={15} />
             <span>{me.acting ? <>Estás dentro de <strong>{me.studio.name}</strong> como administrador. Lo que hagas queda en este estudio.</> : <>Tu espacio de prueba. Lo que cargues acá no lo ve ningún estudio.</>}</span>
             <button className="btn small" onClick={() => void backToAdmin()}><ArrowLeft size={14} /> Volver al panel</button>
+          </div>
+        )}
+        {!me.studio.enabled && (
+          <div className="acting-bar" role="status" data-testid="pending-bar">
+            <Hourglass size={15} />
+            <span>Tu cuenta ya está creada. Falta que el equipo de Folio <strong>habilite tu estudio</strong> para procesar resúmenes; mientras tanto podés recorrer la app.</span>
           </div>
         )}
         {section && section !== 'carga' && (

@@ -3,14 +3,14 @@ import type { Request, Response, NextFunction } from 'express';
 import { one, run, id, now, tx, all, ADMIN_STUDIO } from './db.js';
 import { isPlan, planById } from '../shared/plans.js';
 import { HttpError } from './errors.js';
-import { signupOpen } from './config.js';
+import { signupMode, signupOpen } from './config.js';
 
 export type Role = 'owner' | 'member' | 'admin';
 /**
  * Usuario de la sesión. Un administrador de Folio trabaja sobre su estudio interno o, si eligió
  * "Entrar como estudio", sobre ese estudio con permisos de titular (`acting`).
  */
-export type SessionUser = { id: string; name: string; email: string; role: 'owner' | 'member'; studio_id: string; admin: boolean; acting: boolean; mustChange: boolean };
+export type SessionUser = { id: string; name: string; email: string; role: 'owner' | 'member'; studio_id: string; admin: boolean; acting: boolean; mustChange: boolean; enabled: boolean };
 declare global { namespace Express { interface Request { user?: SessionUser; sessionToken?: string } } }
 
 const COOKIE = 'folio_session';
@@ -45,17 +45,19 @@ function startSession(res: Response, userId: string) {
 
 export function signup(res: Response, body: Record<string, unknown>) {
   if (!signupOpen) throw new HttpError(403, 'Por ahora el alta de estudios la hace el equipo de Folio. Escribinos para pedir acceso.');
+  // Sin cobro en línea no se elige plan: arranca en Starter y el administrador lo cambia si hace falta.
+  const plan = body.plan === undefined || body.plan === '' ? 'starter' : body.plan;
   const studioName = String(body.studioName || '').trim();
   const name = String(body.name || '').trim();
   const email = cleanEmail(body.email);
   if (!studioName || !name || !validEmail(email)) throw new HttpError(400, 'Completá el estudio, tu nombre y un correo válido.');
   checkPassword(body.password);
-  if (!isPlan(body.plan)) throw new HttpError(400, 'Elegí un plan.');
+  if (!isPlan(plan)) throw new HttpError(400, 'Plan inválido.');
   if (one('SELECT id FROM users WHERE email = ?', email)) throw new HttpError(409, 'Ya existe una cuenta con ese correo. Ingresá con tu contraseña.');
   const userId = id();
   tx(() => {
     const studioId = id();
-    run('INSERT INTO studios(id, name, plan, created) VALUES (?,?,?,?)', studioId, studioName, body.plan, now());
+    run('INSERT INTO studios(id, name, plan, active, created) VALUES (?,?,?,?,?)', studioId, studioName, plan, signupMode === 'open' ? 1 : 0, now());
     run('INSERT INTO users(id, studio_id, name, email, password, role, created) VALUES (?,?,?,?,?,?,?)',
       userId, studioId, name, email, hash(String(body.password)), 'owner', now());
   });
@@ -65,8 +67,6 @@ export function signup(res: Response, body: Record<string, unknown>) {
 export function login(res: Response, body: Record<string, unknown>) {
   const user = one<{ id: string; password: string; studio_id: string; role: Role }>('SELECT id, password, studio_id, role FROM users WHERE email = ?', cleanEmail(body.email));
   if (!user || !verify(String(body.password || ''), user.password)) throw new HttpError(401, 'El correo o la contraseña no coinciden.');
-  const studio = one<{ active: number }>('SELECT active FROM studios WHERE id = ?', user.studio_id);
-  if (studio && !studio.active && user.role !== 'admin') throw new HttpError(403, 'El acceso de este estudio está suspendido. Escribinos para reactivarlo.');
   startSession(res, user.id);
 }
 
@@ -82,11 +82,11 @@ export function loadUser(req: Request, _res: Response, next: NextFunction) {
     const row = one<{ id: string; name: string; email: string; role: Role; studio_id: string; must_change: number; acting_studio_id: string | null; active: number }>(
       `SELECT u.id, u.name, u.email, u.role, u.studio_id, u.must_change, s.acting_studio_id, st.active FROM sessions s
        JOIN users u ON u.id = s.user_id JOIN studios st ON st.id = u.studio_id WHERE s.token = ? AND s.expires > ?`, token, now());
-    if (row && (row.active || row.role === 'admin')) {
+    if (row) {
       const admin = row.role === 'admin';
       const acting = admin && !!row.acting_studio_id && !!one('SELECT id FROM studios WHERE id = ?', row.acting_studio_id);
       req.user = {
-        id: row.id, name: row.name, email: row.email, admin, acting, mustChange: !!row.must_change,
+        id: row.id, name: row.name, email: row.email, admin, acting, mustChange: !!row.must_change, enabled: admin || !!row.active,
         role: admin ? 'owner' : (row.role as 'owner' | 'member'),
         studio_id: acting ? row.acting_studio_id! : row.studio_id,
       };
@@ -100,6 +100,13 @@ export function requireUser(req: Request) {
   if (!req.user) throw new HttpError(401, 'Tu sesión terminó. Ingresá de nuevo.');
   if (req.user.mustChange) throw new HttpError(403, 'Antes de seguir, elegí tu propia contraseña.');
   return req.user;
+}
+
+/** Para procesar (subir, contestar, descargar) el estudio tiene que estar habilitado por el administrador. */
+export function requireEnabled(req: Request) {
+  const user = requireUser(req);
+  if (!user.enabled) throw new HttpError(403, 'Tu estudio todavía no está habilitado para procesar resúmenes. Cuando el equipo de Folio lo habilite vas a poder subir PDF y Excel.');
+  return user;
 }
 
 export function requireAdmin(req: Request) {

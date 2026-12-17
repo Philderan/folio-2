@@ -19,7 +19,14 @@ export const aiMode = (): 'openai' | 'local' => (ai.key && !ai.forceLocal ? 'ope
 export const costOf = (input: number, output: number) =>
   (input * ai.inputPerMillion + output * ai.outputPerMillion) / 1_000_000;
 
-/** Alta libre de estudios desde la web. Mientras no haya cobro integrado, queda cerrada: los estudios los crea el administrador. */
-export const signupOpen = process.env.FOLIO_SIGNUP === 'open';
+/**
+ * Alta de estudios desde la web ("Registrarte"):
+ * - approval (por defecto): cualquiera crea su estudio y entra, pero no procesa hasta que el administrador lo habilita;
+ * - open: queda habilitado al registrarse (pruebas y desarrollo);
+ * - closed: sin registro; los estudios los crea el administrador.
+ */
+export const signupMode: 'approval' | 'open' | 'closed' =
+  process.env.FOLIO_SIGNUP === 'open' || process.env.FOLIO_SIGNUP === 'closed' ? process.env.FOLIO_SIGNUP : 'approval';
+export const signupOpen = signupMode !== 'closed';
 /** Contacto que se muestra para pedir acceso (correo o enlace de WhatsApp). */
 export const contact = process.env.FOLIO_CONTACT || '';

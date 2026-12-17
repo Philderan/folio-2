@@ -29,7 +29,7 @@ Los datos quedan en `data/` (SQLite y modelos de Excel). `data/` no entra en Git
 
 `demo/` tiene archivos **ficticios** (`npm run demo:files` los regenera):
 
-1. Como administrador, crear un estudio y entrar con "Entrar" (o con `FOLIO_SIGNUP=open`, registrarse desde la web).
+1. Como administrador, crear un estudio y entrar con "Entrar". O registrarse desde la web ("Registrarte") y habilitar ese estudio con el tilde "Habilitado" del panel.
 2. Nueva carga → subir `1-acme-banco-pampa-2026-07.pdf`.
 3. Cuando lo pida, subir `2-acme-banco-pampa-2025-conciliado.xlsx` (el "Excel del año pasado").
 4. Contestar las dudas (combo o chat: "las transferencias de rivera son cobros") y descargar.

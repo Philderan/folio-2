@@ -56,7 +56,7 @@ function App() {
   if (me && inApp) return <Workspace me={me} route={route} refreshMe={async () => { await refreshMe(); }} />;
   const afterLogin = async () => { const m = await refreshMe(); if (m && !m.user.mustChange) go(home(m)); };
   if (route.path === '/ingresar') return <Login onDone={afterLogin} />;
-  if (route.path === '/registro') return <Signup initialPlan={route.params.get('plan') || 'estudio'} onDone={afterLogin} />;
+  if (route.path === '/registro') return <Signup onDone={afterLogin} />;
   return <Landing loggedIn={!!me} />;
 }
 

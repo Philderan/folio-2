@@ -45,7 +45,7 @@ export function PlanPage({ me, refreshMe }: { me: Me; refreshMe: () => Promise<v
   const [usage, setUsage] = useState<UsageView | null>(null);
   const [busy, setBusy] = useState(false);
   const config = useConfig();
-  const canChange = me.user.role === 'owner' && (config.signupOpen || me.user.admin);
+  const canChange = me.user.admin;
   useEffect(() => { void api<UsageView>('/api/usage').then(setUsage); }, [me.studio.plan.id]);
   const change = async (plan: Plan) => {
     if (!confirm(`¿Cambiar al plan ${plan.name} (US$ ${plan.priceUsd}/mes)?`)) return;
