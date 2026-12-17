@@ -242,19 +242,70 @@ function billedMonths(from: string, to: string): string[] {
   return full.length ? full : [...days].sort((a, b) => b[1] - a[1]).slice(0, 1).map(([m]) => m);
 }
 
-/** Días de un mes que no cubre ningún resumen de la cuenta, separados en "antes" y "después" de lo cubierto. */
-function monthGaps(month: string, list: Statement[]) {
-  const covers = list.map(coverOf).filter(c => c.from && c.to);
-  if (!covers.length) return { before: null, after: null };
-  const covered = (d: string) => covers.some(c => c.from <= d && d <= c.to);
-  const first = `${month}-01`, last = monthEnd(month);
-  let a = first; while (a <= last && !covered(a)) a = addDays(a, 1);
-  let b = last; while (b >= first && !covered(b)) b = addDays(b, -1);
-  if (a > last) return { before: null, after: null };
-  return { before: a > first ? [first, addDays(a, -1)] as const : null, after: b < last ? [addDays(b, 1), last] as const : null };
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const closingOf = (s: Statement) => s.closing ?? (s.opening === null ? null : round2(s.movements.reduce((t, m) => t + m.credit - m.debit, s.opening)));
+
+/** Unión entre dos resúmenes seguidos de una cuenta: días sin cubrir entre ellos y si el saldo empalma. */
+type Link = { from: string; to: string; gap: { from: string; to: string } | null; closing: number | null; opening: number | null; diff: number | null };
+
+function linksOf(list: Statement[]): Link[] {
+  const sorted = list.filter(s => coverOf(s).from && coverOf(s).to).sort((a, b) => coverOf(a).from.localeCompare(coverOf(b).from));
+  return sorted.slice(1).map((next, i) => {
+    const prev = sorted[i];
+    const gapFrom = addDays(coverOf(prev).to, 1), gapTo = addDays(coverOf(next).from, -1);
+    const closing = closingOf(prev);
+    return {
+      from: coverOf(prev).to, to: coverOf(next).from, gap: gapFrom <= gapTo ? { from: gapFrom, to: gapTo } : null,
+      closing, opening: next.opening, diff: closing === null || next.opening === null ? null : round2(next.opening - closing),
+    };
+  });
 }
 
-/** Aviso en el chat cuando un resumen no coincide con el mes calendario. */
+const jumps = (l: Link) => l.diff !== null && Math.abs(l.diff) >= 0.005;
+const jumpText = (l: Link) => `el resumen del ${dm(l.to)} abre en $ ${fmtMoney(l.opening!)} y el anterior cerró en $ ${fmtMoney(l.closing!)}: diferencia $ ${fmtMoney(l.diff!)}`;
+
+/**
+ * Días de un mes que no cubre ningún resumen de la cuenta: "antes" del primer resumen cargado, "después" del último
+ * o "entre" dos resúmenes cargados (con la unión, para saber si el saldo empalma). jump: saldo que no empalma entre
+ * dos resúmenes sin días faltantes; se informa en el mes en que abre el segundo.
+ */
+function monthGaps(month: string, list: Statement[]) {
+  type Range = readonly [string, string];
+  const out = { before: null as Range | null, after: null as Range | null, inside: [] as { from: string; to: string; link: Link }[], jumps: [] as Link[] };
+  const covers = list.map(coverOf).filter(c => c.from && c.to);
+  const first = `${month}-01`, last = monthEnd(month);
+  const covered = (d: string) => covers.some(c => c.from <= d && d <= c.to);
+  const runs: { from: string; to: string }[] = [];
+  for (let d = first; d <= last; d = addDays(d, 1)) {
+    if (covered(d)) continue;
+    const run = runs.at(-1);
+    if (run && run.to === addDays(d, -1)) run.to = d; else runs.push({ from: d, to: d });
+  }
+  // Sin resúmenes con período, o un mes sin ningún día cubierto: no hay nada que avisar.
+  if (!covers.length || (runs.length === 1 && runs[0].from === first && runs[0].to === last)) return out;
+  const links = linksOf(list);
+  const firstFrom = covers.map(c => c.from).sort()[0], lastTo = covers.map(c => c.to).sort().at(-1)!;
+  for (const r of runs) {
+    const link = links.find(l => l.gap && l.gap.from <= r.from && r.from <= l.gap.to);
+    if (r.to < firstFrom) out.before = [r.from, r.to];
+    else if (r.from > lastTo) out.after = [r.from, r.to];
+    else if (link) out.inside.push({ ...r, link });
+  }
+  out.jumps = links.filter(l => !l.gap && jumps(l) && l.to.startsWith(month));
+  return out;
+}
+
+/** Texto sobre el saldo de un hueco entre dos resúmenes cargados. */
+function linkVerdict(l: Link): string {
+  if (l.diff === null) return 'No pude comparar los saldos entre esos resúmenes.';
+  if (!jumps(l)) return `Los saldos empalman (el anterior cierra en $ ${fmtMoney(l.closing!)} y el siguiente abre igual), así que esos días no movieron la cuenta o se compensaron.`;
+  return `Además el saldo no empalma: ${jumpText(l)}. Falta un resumen o hay movimientos sin informar; si lo tenés, subilo acá.`;
+}
+
+const gapRange = (r: { from: string; to: string; link: Link }) =>
+  `del ${dm(r.from)} al ${dm(r.to)}${r.link.gap && (r.link.gap.from !== r.from || r.link.gap.to !== r.to) ? ` (el hueco va del ${dm(r.link.gap.from)} al ${dm(r.link.gap.to)})` : ''}`;
+
+/** Aviso en el chat cuando un resumen no coincide con el mes calendario o los resúmenes no empalman. */
 function cutoffNote(data: JobData): string | null {
   const lines: string[] = [];
   const byAccount = new Map<string, Statement[]>();
@@ -262,15 +313,32 @@ function cutoffNote(data: JobData): string | null {
   for (const list of byAccount.values()) {
     const months = [...new Set(list.flatMap(s => s.movements.map(m => m.date.slice(0, 7))))].sort();
     for (const month of months) {
-      const { before, after } = monthGaps(month, list);
-      const name = shortMonth(month);
+      const { before, after, inside, jumps: jumped } = monthGaps(month, list);
+      const head = `Cta. ${list[0].accountNumber} · **${shortMonth(month)}**`;
       const sources = list.filter(s => s.movements.some(m => m.date.startsWith(month))).length;
-      if (!before && !after) { if (sources > 1) lines.push(`Cta. ${list[0].accountNumber} · **${name}** queda completo con ${sources} resúmenes ✓`); continue; }
-      if (before) lines.push(`Cta. ${list[0].accountNumber} · **${name}**: del ${dm(before[0])} al ${dm(before[1])} está en el resumen anterior. Si ese mes ya lo entregaste, estos movimientos hay que sumarlos a esa hoja; si no, subí acá el resumen anterior y lo completo.`);
-      if (after) lines.push(`Cta. ${list[0].accountNumber} · **${name}**: faltan del ${dm(after[0])} al ${dm(after[1])}, que vienen en el próximo resumen. Si lo subís en esta carga, completo la hoja.`);
+      if (!before && !after && !inside.length && !jumped.length) { if (sources > 1) lines.push(`${head} queda completo con ${sources} resúmenes ✓`); continue; }
+      if (before) lines.push(`${head}: del ${dm(before[0])} al ${dm(before[1])} está en el resumen anterior. Si ese mes ya lo entregaste, estos movimientos hay que sumarlos a esa hoja; si no, subí acá el resumen anterior y lo completo.`);
+      for (const r of inside) lines.push(`${head}: faltan ${gapRange(r)}, entre los resúmenes cargados. ${linkVerdict(r.link)}`);
+      for (const l of jumped) lines.push(`${head}: el saldo no empalma entre resúmenes: ${jumpText(l)}. Revisá si falta un resumen o si el PDF está incompleto; la hoja no va a cuadrar por esa diferencia.`);
+      if (after) lines.push(`${head}: faltan del ${dm(after[0])} al ${dm(after[1])}, que vienen en el próximo resumen. Si lo subís en esta carga, completo la hoja.`);
     }
   }
   return lines.length ? ['**Cortes de mes.** Cada movimiento va a la hoja del mes de su fecha, aunque llegue en otro resumen:', ...lines.map(l => '- ' + l)].join('\n') : null;
+}
+
+/** Nota para la hoja de un mes al que le faltan días o cuyos resúmenes no empalman. */
+function sheetWarning(month: string, list: Statement[]): string | undefined {
+  const { before, after, inside, jumps: jumped } = monthGaps(month, list);
+  const missing = [
+    before && `del ${dm(before[0])} al ${dm(before[1])} (están en el resumen anterior)`,
+    ...inside.map(r => `${gapRange(r)} (entre los resúmenes cargados; ${r.link.diff === null ? 'no se pudo comparar el saldo' : jumps(r.link) ? `el saldo no empalma por $ ${fmtMoney(r.link.diff)}` : 'los saldos empalman'})`),
+    after && `del ${dm(after[0])} al ${dm(after[1])} (vienen en el próximo resumen)`,
+  ].filter(Boolean);
+  const text = [
+    missing.length ? `Hoja incompleta: faltan los movimientos ${missing.join(' y ')}. Los saldos son los de los días cubiertos.` : '',
+    ...jumped.map(l => `El saldo no empalma entre resúmenes: ${jumpText(l)}. La hoja no cuadra por esa diferencia.`),
+  ].filter(Boolean).join(' ');
+  return text || undefined;
 }
 
 function updateTitle(row: JobRow, data: JobData) {
@@ -728,12 +796,10 @@ export async function download(user: SessionUser, jobId: string, groupId: string
     for (const [period, bucket] of [...buckets].sort((x, y) => x[0].localeCompare(y[0]))) {
       const label = monthLabel(period);
       const fallback = (multi ? `${label} ${account}` : label).replace(/^(\w)(\w*)/, (_m, a: string, b: string) => a + b.toLowerCase());
-      const { before, after } = monthGaps(period, list);
-      const missing = [before && `del ${dm(before[0])} al ${dm(before[1])} (están en el resumen anterior)`, after && `del ${dm(after[0])} al ${dm(after[1])} (vienen en el próximo resumen)`].filter(Boolean);
       sheets.push({
         name: pattern ? sheetNameFor(pattern, period, account) : fallback,
         period, account, opening: bucket.opening, closing: bucket.closing,
-        missing: missing.length ? `Hoja incompleta: faltan los movimientos ${missing.join(' y ')}. Los saldos son los de los días cubiertos.` : undefined,
+        missing: sheetWarning(period, list),
         rows: bucket.rows.map(m => {
           const c = classifyMovement(data, g, m, ctx);
           const column = c.column ?? c.suggestion?.column ?? null;

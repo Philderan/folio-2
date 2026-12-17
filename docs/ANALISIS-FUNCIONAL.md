@@ -89,7 +89,13 @@ Muchos bancos cierran el resumen a mitad de mes (por ejemplo, el 28). Folio arma
 
 - Lo del 29 y 30/06 que llega en el resumen de julio va a la hoja de junio. Si los dos resúmenes están en la misma carga, junio sale completo en una sola hoja y los saldos se encadenan (saldo al 31/05 y al 30/06).
 - Folio lee el período impreso ("Periodo del Extracto: 29/05/2026 al 28/06/2026") para saber qué días cubre cada resumen, aunque esos días no tengan movimientos.
-- Si a un mes le faltan días, avisa en el chat ("julio: faltan del 29/07 al 31/07, vienen en el próximo resumen") y deja una nota en la celda del período de esa hoja. Los saldos de esa hoja son los de los días cubiertos.
+- Si a un mes le faltan días, avisa en el chat y deja una nota en la celda del período de esa hoja. Los saldos de esa hoja son los de los días cubiertos. Distingue tres casos:
+  - antes del primer resumen cargado: "del 01/05 al 28/05 está en el resumen anterior";
+  - después del último: "faltan del 29/07 al 31/07, vienen en el próximo resumen";
+  - entre dos resúmenes cargados: "faltan del 11/06 al 19/06, entre los resúmenes cargados". Si el hueco cruza de mes, cada hoja dice su tramo y el hueco completo.
+- Entre dos resúmenes seguidos de la misma cuenta, Folio compara el **saldo** de cierre del primero con el de apertura del segundo, haya o no días faltantes:
+  - si empalman y faltan días: "los saldos empalman, así que esos días no movieron la cuenta o se compensaron";
+  - si no empalman: "el resumen del 16/06 abre en $ 100.500,00 y el anterior cerró en $ 99.000,00: diferencia $ 1.500,00", en el chat y en la nota de la hoja. Un mes no se da por "completo ✓" si sus resúmenes no empalman.
 - Cupo: un resumen cuenta por los meses que cubre en al menos 15 días. El resumen del 29/05 al 28/06 cuenta como junio, no como mayo y junio.
 
 Hoy **no** se juntan resúmenes de cargas distintas: si junio ya se descargó en otra carga, los días 29 y 30 que llegan con julio salen en una hoja de junio aparte, con el aviso (ver supuesto I).

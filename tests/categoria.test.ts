@@ -149,3 +149,59 @@ test('cortes de mes: lo del 29 y 30/06 que llega en el resumen de julio va a la 
   assert.match(String(wb.getWorksheet(`07 ${tail}`)!.getCell('G1').note), /faltan los movimientos del 29\/07 al 31\/07/);
   assert.equal(wb.getWorksheet(`07 ${tail}`)!.getCell('L21').value, 133000);
 });
+
+/** Sube dos resúmenes de la misma cuenta y devuelve el aviso del chat y el Excel descargado. */
+async function twoStatements(studio: string, first: ReturnType<typeof cortePdf>, second: ReturnType<typeof cortePdf>) {
+  const c = new Client(server.base);
+  await c.req('POST', '/api/signup', { studioName: `Estudio ${studio}`, name: 'Demo', email: `demo@${studio}.test`, password: 'clave-segura-1', plan: 'starter' });
+  const created = await c.req<JobView>('POST', '/api/jobs');
+  let job: JobView = await c.upload(created.id, [
+    { name: 'primer-resumen.pdf', buffer: first.buffer }, { name: 'segundo-resumen.pdf', buffer: second.buffer },
+    { name: 'Planillas 2025.xlsx', buffer: await categoriaWorkbook(2025) },
+  ]);
+  assert.deepEqual(job.messages.filter(m => m.kind === 'error').map(m => m.text), []);
+  const notice = job.messages.find(m => /Cortes de mes/.test(m.text))?.text || '';
+  if (job.questions.length) job = await c.req('POST', `/api/jobs/${job.id}/answers`, { answers: job.questions.filter(q => q.suggestion).map(q => ({ questionId: q.id, column: q.suggestion!.column })) });
+  const res = await c.req<Response>('GET', `/api/jobs/${job.id}/groups/${job.groups[0].id}/download`, undefined, true);
+  assert.equal(res.status, 200);
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(await res.arrayBuffer());
+  const note = (month: string) => String(wb.getWorksheet(`${month} ${CUENTA.slice(-4)}`)?.getCell('G1').note ?? '');
+  return { notice, wb, note };
+}
+
+const fee = (date: string): [string, string, number] => [date, 'N/D MANTENIMIENTO MENSUAL PAQUETE', -1000];
+
+test('cortes de mes: faltan días entre dos resúmenes pero los saldos empalman', async () => {
+  const first = cortePdf('01/06/2026', '10/06/2026', 100000, [fee('10/06/26')]);
+  const second = cortePdf('20/06/2026', '30/06/2026', first.closing, [fee('22/06/26')]);
+  const { notice, note, wb } = await twoStatements('hueco', first, second);
+  assert.match(notice, /jun 2026\*\*: faltan del 11\/06 al 19\/06, entre los resúmenes cargados\. Los saldos empalman/);
+  assert.doesNotMatch(notice, /queda completo|no empalma|resumen anterior|próximo resumen/);
+  assert.match(note('06'), /del 11\/06 al 19\/06 \(entre los resúmenes cargados; los saldos empalman\)/);
+  const jun = wb.getWorksheet(`06 ${CUENTA.slice(-4)}`)!;
+  assert.equal(jun.getCell('L21').value, 100000);
+  assert.equal(jun.getCell('L22').value, 98000);
+});
+
+test('cortes de mes: sin días faltantes, un saldo que no empalma se avisa con la diferencia', async () => {
+  const first = cortePdf('01/06/2026', '15/06/2026', 100000, [fee('10/06/26')]);
+  const second = cortePdf('16/06/2026', '30/06/2026', first.closing + 1500, [fee('22/06/26')]);
+  const { notice, note } = await twoStatements('salto', first, second);
+  const jump = /el resumen del 16\/06 abre en \$ 100\.500,00 y el anterior cerró en \$ 99\.000,00: diferencia \$ 1\.500,00/;
+  assert.match(notice, jump);
+  assert.doesNotMatch(notice, /queda completo|faltan/);
+  assert.match(note('06'), jump);
+  assert.doesNotMatch(note('06'), /Hoja incompleta/);
+});
+
+test('cortes de mes: un hueco que cruza de mes queda entre los resúmenes cargados', async () => {
+  const first = cortePdf('01/06/2026', '10/06/2026', 100000, [fee('10/06/26')]);
+  const second = cortePdf('20/07/2026', '31/07/2026', first.closing, [fee('22/07/26')]);
+  const { notice, note } = await twoStatements('cruce', first, second);
+  assert.match(notice, /jun 2026\*\*: faltan del 11\/06 al 30\/06 \(el hueco va del 11\/06 al 19\/07\), entre los resúmenes cargados\. Los saldos empalman/);
+  assert.match(notice, /jul 2026\*\*: faltan del 01\/07 al 19\/07 \(el hueco va del 11\/06 al 19\/07\), entre los resúmenes cargados/);
+  assert.doesNotMatch(notice, /resumen anterior|próximo resumen|queda completo/);
+  assert.match(note('06'), /del 11\/06 al 30\/06.*entre los resúmenes cargados; los saldos empalman/);
+  assert.match(note('07'), /del 01\/07 al 19\/07.*entre los resúmenes cargados; los saldos empalman/);
+});
